@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from clients.asterdex_client import AsterDexClient, OrderSide, OrderType, PositionSide
+from clients.asterdex_client import AsterDexClient, AsterDexError, OrderSide, OrderType, PositionSide
 from utils.signer import AsterDexSigner
 
 try:
@@ -169,8 +169,119 @@ class V3ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&signature=0x", sent["content"])
         self.assertIn("positionSide=SHORT", sent["content"])
 
-    async def test_v3_hedge_mode_does_not_send_reduce_only(self):
+    def fake_exchange(self, client, dual_side, mode_errors=0):
+        """按端点应答: 持仓模式查询返回 dual_side, 下单返回成功; 记录所有调用"""
+        calls = []
+        failures = {"left": mode_errors}
+
+        async def fake_request(method, endpoint, params=None, signed=True):
+            calls.append((method, endpoint, dict(params or {})))
+            if endpoint.endswith("/positionSide/dual"):
+                if failures["left"] > 0:
+                    failures["left"] -= 1
+                    raise AsterDexError("timeout")
+                return {"dualSidePosition": dual_side}
+            return FakeOkResponse().json()
+
+        client._request = fake_request
+        return calls
+
+    @staticmethod
+    def order_calls(calls):
+        return [c for c in calls if c[0] == "POST" and c[1].endswith("/order")]
+
+    async def test_one_way_account_closing_short_keeps_reduce_only_and_omits_position_side(self):
+        # 生产账户 1 的实际情况: 单向持仓, 策略按 SHORT + reduce_only 平空
         client = self.make_client()
+        calls = self.fake_exchange(client, dual_side=False)
+
+        result = await client.place_order(
+            "BTCUSDT", OrderSide.BUY, OrderType.MARKET, Decimal("0.03"),
+            position_side=PositionSide.SHORT, reduce_only=True,
+        )
+
+        self.assertTrue(result.success)
+        params = self.order_calls(calls)[0][2]
+        self.assertEqual(params["reduceOnly"], "true")
+        self.assertNotIn("positionSide", params)
+
+    async def test_one_way_account_opening_short_sends_neither_flag(self):
+        client = self.make_client()
+        calls = self.fake_exchange(client, dual_side=False)
+
+        await client.place_order(
+            "BTCUSDT", OrderSide.SELL, OrderType.MARKET, Decimal("0.03"),
+            position_side=PositionSide.SHORT,
+        )
+
+        params = self.order_calls(calls)[0][2]
+        self.assertNotIn("positionSide", params)
+        self.assertNotIn("reduceOnly", params)
+
+    async def test_hedge_account_sends_position_side_and_drops_reduce_only(self):
+        client = self.make_client()
+        calls = self.fake_exchange(client, dual_side=True)
+
+        await client.place_order(
+            "BTCUSDT", OrderSide.BUY, OrderType.MARKET, Decimal("0.03"),
+            position_side=PositionSide.SHORT, reduce_only=True,
+        )
+
+        params = self.order_calls(calls)[0][2]
+        self.assertEqual(params["positionSide"], "SHORT")
+        self.assertNotIn("reduceOnly", params)
+
+    async def test_hedge_account_rejects_order_without_long_or_short(self):
+        client = self.make_client()
+        calls = self.fake_exchange(client, dual_side=True)
+
+        result = await client.place_order(
+            "BTCUSDT", OrderSide.SELL, OrderType.MARKET, Decimal("0.03"),
+            position_side=PositionSide.BOTH,
+        )
+
+        self.assertFalse(result.success)
+        self.assertEqual(self.order_calls(calls), [])
+
+    async def test_position_mode_is_queried_once_and_cached(self):
+        client = self.make_client()
+        calls = self.fake_exchange(client, dual_side=False)
+
+        for _ in range(3):
+            await client.place_order(
+                "BTCUSDT", OrderSide.SELL, OrderType.MARKET, Decimal("0.03"),
+                position_side=PositionSide.SHORT,
+            )
+
+        mode_calls = [c for c in calls if c[1].endswith("/positionSide/dual")]
+        self.assertEqual(len(mode_calls), 1)
+        self.assertEqual(mode_calls[0][0], "GET")
+        self.assertEqual(len(self.order_calls(calls)), 3)
+
+    async def test_unknown_position_mode_fails_closed_and_is_retried_later(self):
+        client = self.make_client()
+        calls = self.fake_exchange(client, dual_side=False, mode_errors=1)
+
+        first = await client.place_order(
+            "BTCUSDT", OrderSide.SELL, OrderType.MARKET, Decimal("0.03"),
+            position_side=PositionSide.SHORT,
+        )
+        self.assertFalse(first.success)
+        self.assertEqual(self.order_calls(calls), [])
+
+        second = await client.place_order(
+            "BTCUSDT", OrderSide.SELL, OrderType.MARKET, Decimal("0.03"),
+            position_side=PositionSide.SHORT,
+        )
+        self.assertTrue(second.success)
+        self.assertEqual(len(self.order_calls(calls)), 1)
+
+
+class V1OrderParamsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_v1_does_not_query_position_mode_and_keeps_reduce_only(self):
+        client = AsterDexClient(
+            user_address="SoLanaAddr", api_key="key", api_secret="secret", chain="solana",
+        )
         client._request = AsyncMock(return_value=FakeOkResponse().json())
 
         await client.place_order(
@@ -178,21 +289,11 @@ class V3ClientTests(unittest.IsolatedAsyncioTestCase):
             position_side=PositionSide.SHORT, reduce_only=True,
         )
 
-        params = client._request.call_args.args[2]
-        self.assertNotIn("reduceOnly", params)
-        self.assertEqual(params["positionSide"], "SHORT")
-
-    async def test_v3_one_way_mode_keeps_reduce_only(self):
-        client = self.make_client()
-        client._request = AsyncMock(return_value=FakeOkResponse().json())
-
-        await client.place_order(
-            "BTCUSDT", OrderSide.BUY, OrderType.MARKET, Decimal("0.03"),
-            position_side=PositionSide.BOTH, reduce_only=True,
-        )
-
-        params = client._request.call_args.args[2]
+        self.assertEqual(client._request.await_count, 1)
+        method, endpoint, params = client._request.call_args.args[:3]
+        self.assertEqual((method, endpoint), ("POST", "/fapi/v1/order"))
         self.assertEqual(params["reduceOnly"], "true")
+        self.assertNotIn("positionSide", params)
 
 
 if __name__ == "__main__":
