@@ -103,7 +103,10 @@ class AsterDexConfig:
 
     def is_hmac_mode(self) -> bool:
         """是否使用 HMAC 签名模式"""
-        return self.chain.lower() == "solana" or (self.api_key and self.api_secret)
+        # 与 AsterDexSigner 一致: evm 一律 EIP-712, 即使残留了 api_key
+        return self.chain.lower() == "solana" or (
+            self.chain.lower() != "evm" and bool(self.api_key and self.api_secret)
+        )
 
 
 @dataclass

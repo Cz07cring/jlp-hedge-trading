@@ -186,11 +186,28 @@ class AsterDexClient:
 
         for attempt in range(1, self.max_retries + 1):
             try:
-                # 签名参数包含毫秒级 timestamp，必须每次重试前重新生成。
-                params = self.signer.sign_simple(request_params) if signed else dict(request_params)
+                # 签名每次重试前重新生成 (v1 含毫秒 timestamp, v3 含 nonce)。
+                raw_query: Optional[str] = None
+                params = None
+                if signed and getattr(self.signer, "mode", None) == "evm":
+                    raw_query = self.signer.sign_query_string(request_params)
+                else:
+                    params = self.signer.sign_simple(request_params) if signed else dict(request_params)
 
                 async with httpx.AsyncClient(timeout=self.timeout) as client:
-                    if method == "GET":
+                    if raw_query is not None:
+                        # v3 的签名覆盖原始查询串，必须原样发送，不能再经 params/data 二次编码
+                        form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                        form_headers.update(base_headers)
+                        if method == "GET":
+                            response = await client.get(f"{url}?{raw_query}", headers=base_headers)
+                        elif method == "POST":
+                            response = await client.post(url, content=raw_query, headers=form_headers)
+                        elif method == "DELETE":
+                            response = await client.delete(f"{url}?{raw_query}", headers=base_headers)
+                        else:
+                            raise ValueError(f"不支持的 HTTP 方法: {method}")
+                    elif method == "GET":
                         response = await client.get(url, params=params, headers=base_headers)
                     elif method == "POST":
                         # AsterDex 要求 POST 使用 form-urlencoded 格式
@@ -459,8 +476,10 @@ class AsterDexClient:
         if self.api_version == "v3":
             params["positionSide"] = position_side.value
 
-        # reduceOnly 两个版本都支持 (平仓时可绕过最小名义价值限制)
-        if reduce_only:
+        # reduceOnly: v1 两种模式都支持 (平仓时可绕过最小名义价值限制)。
+        # v3 文档: LONG/SHORT (双向持仓) 下不能发送 reduceOnly，平仓方向由 positionSide 决定。
+        hedge_side = position_side in (PositionSide.LONG, PositionSide.SHORT)
+        if reduce_only and not (self.api_version == "v3" and hedge_side):
             params["reduceOnly"] = "true"
 
         if order_type == OrderType.LIMIT:
