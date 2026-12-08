@@ -145,6 +145,9 @@ class AsterDexClient:
         # 根据链类型选择 API 版本: Solana 用 v1, EVM 用 v3
         self.api_version = "v1" if self.chain == "solana" else "v3"
 
+        # 账户持仓模式 (True=双向, False=单向), 第一次 v3 下单前向交易所查询后缓存
+        self._dual_side_position: Optional[bool] = None
+
         # 初始化签名器
         self.signer = AsterDexSigner(
             user_address=user_address,
@@ -472,14 +475,25 @@ class AsterDexClient:
             "quantity": str(quantity),
         }
 
-        # v3 API 支持 positionSide，v1 不支持
+        # 参数取决于账户在交易所的持仓模式, 而不是调用方传入的 position_side:
+        # - 单向持仓: 不发 positionSide (默认 BOTH), reduceOnly 照常发送。
+        # - 双向持仓 (仅 v3): 必须发 LONG/SHORT, 不能发 reduceOnly。
+        # v1 路径保持原行为: 不发 positionSide。
+        dual_side = False
         if self.api_version == "v3":
-            params["positionSide"] = position_side.value
+            try:
+                dual_side = await self.get_dual_side_position()
+            except AsterDexError as e:
+                logger.error(f"下单失败: 无法确认持仓模式: {e.message}")
+                return OrderResult(success=False, error=f"无法确认持仓模式: {e.message}")
 
-        # reduceOnly: v1 两种模式都支持 (平仓时可绕过最小名义价值限制)。
-        # v3 文档: LONG/SHORT (双向持仓) 下不能发送 reduceOnly，平仓方向由 positionSide 决定。
-        hedge_side = position_side in (PositionSide.LONG, PositionSide.SHORT)
-        if reduce_only and not (self.api_version == "v3" and hedge_side):
+        if dual_side:
+            if position_side not in (PositionSide.LONG, PositionSide.SHORT):
+                error = f"双向持仓账户下单必须指定 LONG/SHORT, 收到 {position_side.value}"
+                logger.error(f"下单失败: {error}")
+                return OrderResult(success=False, error=error)
+            params["positionSide"] = position_side.value
+        elif reduce_only:
             params["reduceOnly"] = "true"
 
         if order_type == OrderType.LIMIT:
@@ -518,8 +532,26 @@ class AsterDexClient:
             )
 
         except AsterDexError as e:
+            if e.code == -4061:
+                # 持仓方向与账户设置不符: 模式可能在运行中被改过, 下次下单重新查询
+                self._dual_side_position = None
             logger.error(f"下单失败: {e.message}")
             return OrderResult(success=False, error=e.message)
+
+    async def get_dual_side_position(self) -> bool:
+        """
+        查询账户持仓模式 (True=双向, False=单向), 成功后缓存; 失败抛 AsterDexError 且不缓存
+        """
+        if self._dual_side_position is None:
+            data = await self._request("GET", f"/fapi/{self.api_version}/positionSide/dual", {})
+            value = data.get("dualSidePosition") if isinstance(data, dict) else None
+            if isinstance(value, str):
+                value = value.lower() == "true"
+            if not isinstance(value, bool):
+                raise AsterDexError(f"持仓模式响应无法解析: {data!r}")
+            self._dual_side_position = value
+            logger.info(f"账户持仓模式: {'双向' if value else '单向'}")
+        return self._dual_side_position
 
     async def cancel_order(
         self,
