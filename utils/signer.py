@@ -212,7 +212,10 @@ class AsterDexSigner:
             encode_typed_data(full_message=typed_data),
             private_key=self.private_key,
         )
-        signature = "0x" + signed.signature.hex().removeprefix("0x")
+        sig_hex = signed.signature.hex()
+        if sig_hex.startswith("0x"):
+            sig_hex = sig_hex[2:]
+        signature = "0x" + sig_hex
 
         logger.debug(f"EIP-712 签名完成: nonce={fields['nonce']}")
 
