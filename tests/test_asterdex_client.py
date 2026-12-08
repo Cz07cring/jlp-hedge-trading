@@ -7,7 +7,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from clients.asterdex_client import AsterDexClient
+from clients.asterdex_client import AsterDexClient, AsterDexError
 from utils.signer import AsterDexSigner
 
 
@@ -58,7 +58,53 @@ async def no_sleep(_seconds):
     return None
 
 
+class HtmlNotFoundResponse:
+    status_code = 404
+    text = "<!DOCTYPE html><html><body>not found</body></html>"
+
+    def json(self):
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+
+class HtmlNotFoundAsyncClient:
+    calls = 0
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def post(self, url, data=None, headers=None):
+        type(self).calls += 1
+        return HtmlNotFoundResponse()
+
+
 class AsterDexClientRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_non_json_404_fails_fast_without_retry(self):
+        HtmlNotFoundAsyncClient.calls = 0
+        client = AsterDexClient(
+            user_address="wallet",
+            api_key="key",
+            api_secret="secret",
+            chain="solana",
+            max_retries=3,
+        )
+        client.signer = FakeSigner()
+
+        with patch("clients.asterdex_client.httpx.AsyncClient", HtmlNotFoundAsyncClient), patch(
+            "clients.asterdex_client.asyncio.sleep", no_sleep
+        ):
+            with self.assertRaises(AsterDexError) as ctx:
+                await client._request("POST", "/fapi/v1/order", {"symbol": "BTCUSDT"})
+
+        self.assertEqual(HtmlNotFoundAsyncClient.calls, 1)
+        self.assertEqual(ctx.exception.code, 404)
+        self.assertIn("/fapi/v1/order", ctx.exception.message)
+
     async def test_signed_request_refreshes_signature_for_each_retry(self):
         RetryAsyncClient.calls = []
         client = AsterDexClient(

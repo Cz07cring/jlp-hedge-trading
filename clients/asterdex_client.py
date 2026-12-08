@@ -208,7 +208,14 @@ class AsterDexClient:
                     elif response.status_code == 418:
                         raise AsterDexError("IP 被临时封禁", code=418)
                     elif response.status_code >= 400:
-                        error_data = response.json() if response.text else {}
+                        # 非 JSON 错误页 (如网关 404 HTML) 不能让 json() 的 ValueError 漏到通用重试分支
+                        try:
+                            error_data = response.json() if response.text else {}
+                        except ValueError:
+                            raise AsterDexError(
+                                f"HTTP {response.status_code} {method} {endpoint}: 非 JSON 响应",
+                                code=response.status_code,
+                            )
                         raise AsterDexError(
                             error_data.get("msg", f"HTTP {response.status_code}"),
                             code=error_data.get("code", response.status_code)
