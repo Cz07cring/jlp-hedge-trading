@@ -2,25 +2,41 @@
 AsterDex 签名工具
 
 支持两种签名方式:
-1. EVM-style (Web3 ECDSA) - 用于 EVM 链 (Ethereum, BSC, Arbitrum)
-2. HMAC-SHA256 - 用于 Solana 链
+1. EIP-712 (API v3) - 用于 EVM 链，签名对象为 AsterSignTransaction 域下的 Message.msg
+2. HMAC-SHA256 - 用于 Solana 链 (v1 API)
 
-参考: https://github.com/asterdex/api-docs
+v3 签名细节对照 ccxt 的 aster 实现 (sign 方法)。
 """
 
 import time
-import json
 import hmac
 import hashlib
 import logging
 from typing import Dict, Any, Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 logger = logging.getLogger(__name__)
 
+V3_DOMAIN_NAME = "AsterSignTransaction"
+V3_DOMAIN_VERSION = "1"
+V3_CHAIN_ID = 1666
+V3_VERIFYING_CONTRACT = "0x0000000000000000000000000000000000000000"
+
+# 与 JavaScript encodeURIComponent 保持一致: 这些字符不编码
+_URI_SAFE = "-_.!~*'()"
+
+
+def _encode_value(value: Any) -> str:
+    """参数值编码 (与 encodeURIComponent 一致，布尔值为 true/false)"""
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    else:
+        text = str(value)
+    return quote(text, safe=_URI_SAFE)
+
 
 class AsterDexSigner:
-    """AsterDex 签名器 - 支持 EVM 和 Solana 两种模式"""
+    """AsterDex 签名器 - 支持 EVM (v3 EIP-712) 和 Solana (HMAC) 两种模式"""
 
     def __init__(
         self,
@@ -37,8 +53,8 @@ class AsterDexSigner:
         """
         初始化签名器
 
-        EVM 模式 (Ethereum/BSC/Arbitrum):
-            user_address: 主钱包地址 (EOA)
+        EVM 模式 (v3, EIP-712):
+            user_address: 主钱包地址 (EOA, 0x 开头)
             signer_address: API 钱包地址
             private_key: API 钱包私钥
 
@@ -49,8 +65,10 @@ class AsterDexSigner:
         """
         self.chain = chain.lower()
         self.user_address = user_address
+        self._last_nonce = 0
 
-        if self.chain == "solana" or (api_key and api_secret):
+        # 模式由 chain 决定: solana 用 HMAC; evm 一律用 EIP-712 (即使配置里残留了 api_key)
+        if self.chain == "solana" or (self.chain != "evm" and api_key and api_secret):
             # HMAC 模式
             self.mode = "hmac"
             self.api_key = api_key
@@ -86,15 +104,18 @@ class AsterDexSigner:
         return int(time.time() * 1000)
 
     def get_nonce(self) -> int:
-        """获取 nonce (微秒)"""
-        return int(time.time() * 1_000_000)
+        """获取 v3 nonce (微秒)，保证严格递增"""
+        nonce = int(time.time() * 1_000_000)
+        if nonce <= self._last_nonce:
+            nonce = self._last_nonce + 1
+        self._last_nonce = nonce
+        return nonce
 
     def sign(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """对请求参数进行签名"""
-        if self.mode == "hmac":
-            return self._sign_hmac(params)
-        else:
-            return self._sign_evm(params)
+        """HMAC 模式签名，返回待发送的参数字典 (EVM 模式请用 sign_query_string)"""
+        if self.mode != "hmac":
+            raise ValueError("EVM (v3) 签名请使用 sign_query_string()")
+        return self._sign_hmac(params)
 
     def _sign_hmac(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -137,81 +158,68 @@ class AsterDexSigner:
 
         return str_params
 
-    def _sign_evm(self, params: Dict[str, Any]) -> Dict[str, Any]:
+    def sign_query_string(self, params: Dict[str, Any]) -> str:
         """
-        EVM-style 签名 (Web3 ECDSA)
+        v3 EIP-712 签名，返回已签名的查询串 (GET 的 query 或 POST 的 form body)。
+
+        顺序: nonce, user, signer, 业务参数 (保持插入顺序，不排序)。
+        每个值按 encodeURIComponent 编码；签名的 msg 即为这串编码后的内容。
+        签名以 &signature=0x... 追加在末尾。
+
+        调用方必须原样发送返回值，不能再经过 httpx 的 params/data 重新编码。
         """
+        if self.mode != "evm":
+            raise ValueError("sign_query_string 只用于 EVM (v3) 模式")
+
         from eth_account import Account
-        from eth_account.messages import encode_defunct
-        from eth_abi import encode
-        from web3 import Web3
+        from eth_account.messages import encode_typed_data
 
-        # 过滤 None 值，创建副本
-        my_dict = {key: value for key, value in params.items() if value is not None}
-
-        # 添加系统参数
-        my_dict['recvWindow'] = 50000
-        my_dict['timestamp'] = self.get_timestamp()
-
-        # 生成 nonce
-        nonce = self.get_nonce()
-
-        # 将所有值转为字符串
-        self._trim_dict(my_dict)
-
-        # 按 key 排序，生成紧凑 JSON
-        json_str = json.dumps(my_dict, sort_keys=True, separators=(',', ':'))
-
-        # 使用 eth_abi 编码
-        encoded = encode(
-            ['string', 'address', 'address', 'uint256'],
-            [json_str, self.user, self.signer, nonce]
-        )
-
-        # Keccak256 哈希
-        keccak_hex = Web3.keccak(encoded).hex()
-
-        # 签名
-        signable_msg = encode_defunct(hexstr=keccak_hex)
-        signed_message = Account.sign_message(
-            signable_message=signable_msg,
-            private_key=self.private_key
-        )
-
-        # 添加签名相关参数
-        my_dict['nonce'] = str(nonce)
-        my_dict['user'] = self.user
-        my_dict['signer'] = self.signer
-        my_dict['signature'] = '0x' + signed_message.signature.hex()
-
-        logger.debug(f"EVM 签名完成: nonce={nonce}")
-
-        return my_dict
-
-    def _trim_dict(self, my_dict: Dict[str, Any]) -> Dict[str, Any]:
-        """将字典所有值转为字符串"""
-        for key in my_dict:
-            value = my_dict[key]
-            if isinstance(value, list):
-                new_value = []
-                for item in value:
-                    if isinstance(item, dict):
-                        new_value.append(json.dumps(self._trim_dict(item), separators=(',', ':')))
-                    else:
-                        new_value.append(str(item))
-                my_dict[key] = json.dumps(new_value, separators=(',', ':'))
+        fields: Dict[str, Any] = {
+            "nonce": str(self.get_nonce()),
+            "user": self.user,
+            "signer": self.signer,
+        }
+        for key, value in params.items():
+            if value is None:
                 continue
-            if isinstance(value, dict):
-                my_dict[key] = json.dumps(self._trim_dict(value), separators=(',', ':'))
-                continue
-            if isinstance(value, bool):
-                my_dict[key] = str(value).lower()
-            else:
-                my_dict[key] = str(value)
-        return my_dict
+            if key in fields:
+                raise ValueError(f"业务参数不能与系统参数同名: {key}")
+            fields[key] = value
+
+        msg = "&".join(f"{key}={_encode_value(value)}" for key, value in fields.items())
+
+        typed_data = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "version", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                    {"name": "verifyingContract", "type": "address"},
+                ],
+                "Message": [{"name": "msg", "type": "string"}],
+            },
+            "primaryType": "Message",
+            "domain": {
+                "name": V3_DOMAIN_NAME,
+                "version": V3_DOMAIN_VERSION,
+                "chainId": V3_CHAIN_ID,
+                "verifyingContract": V3_VERIFYING_CONTRACT,
+            },
+            "message": {"msg": msg},
+        }
+
+        signed = Account.sign_message(
+            encode_typed_data(full_message=typed_data),
+            private_key=self.private_key,
+        )
+        signature = "0x" + signed.signature.hex().removeprefix("0x")
+
+        logger.debug(f"EIP-712 签名完成: nonce={fields['nonce']}")
+
+        return f"{msg}&signature={signature}"
 
     def sign_simple(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """sign 的别名"""
+        """sign 的别名 (仅 HMAC 模式)"""
         return self.sign(params)
 
     def get_headers(self) -> Dict[str, str]:
