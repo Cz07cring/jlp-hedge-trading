@@ -59,6 +59,10 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # metadata-action 默认 latest=auto, 会在 semver 标签构建时自动推 latest。
+          # 关掉它; 手动触发并输入 tag=latest 时仍会由下面的 type=raw 产出 latest。
+          flavor: |
+            latest=false
           tags: |
             # 手动触发时使用输入的 tag
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
