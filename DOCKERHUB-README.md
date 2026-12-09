@@ -53,7 +53,7 @@ docker run -d \
   -v $(pwd)/config:/app/config:ro \
   -v $(pwd)/data:/app/data \
   -v $(pwd)/logs:/app/logs \
-  ring07c/jlphedge:latest
+  ring07c/jlphedge:1.2.7
 
 # View logs | 查看日志
 docker logs -f jlp-hedge
@@ -65,7 +65,7 @@ docker logs -f jlp-hedge
 version: '3.8'
 services:
   jlp-hedge:
-    image: ring07c/jlphedge:latest
+    image: ring07c/jlphedge:1.2.7
     container_name: jlp-hedge
     restart: unless-stopped
     volumes:

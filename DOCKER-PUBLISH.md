@@ -65,11 +65,12 @@ docker login
 ```bash
 cd jlp-hedge-trading
 
+# 生产只发布固定版本号标签，不推送 latest（见 .github/workflows/docker-publish.yml）
 # 构建
-docker build -t ring07c/jlphedge:latest .
+docker build -t ring07c/jlphedge:1.2.7 .
 
 # 推送
-docker push ring07c/jlphedge:latest
+docker push ring07c/jlphedge:1.2.7
 ```
 
 **多平台构建：**
@@ -81,8 +82,7 @@ docker buildx create --name multiarch --use
 # 构建并推送（同时支持 amd64 和 arm64）
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  -t ring07c/jlphedge:latest \
-  -t ring07c/jlphedge:v1.0.0 \
+  -t ring07c/jlphedge:1.2.7 \
   --push .
 ```
 
@@ -118,13 +118,13 @@ chmod +x scripts/build-docker.sh
 
 ```bash
 # 拉取镜像
-docker pull ring07c/jlphedge:latest
+docker pull ring07c/jlphedge:1.2.7
 
 # 检查镜像信息
-docker inspect ring07c/jlphedge:latest
+docker inspect ring07c/jlphedge:1.2.7
 
 # 测试运行（会因缺少配置而退出，但能验证镜像是否正常）
-docker run --rm ring07c/jlphedge:latest python -c "print('Image OK')"
+docker run --rm ring07c/jlphedge:1.2.7 python -c "print('Image OK')"
 ```
 
 ## 镜像安全
@@ -133,10 +133,10 @@ docker run --rm ring07c/jlphedge:latest python -c "print('Image OK')"
 
 ```bash
 # 使用 Docker Scout 扫描漏洞
-docker scout cves ring07c/jlphedge:latest
+docker scout cves ring07c/jlphedge:1.2.7
 
 # 或使用 Trivy
-trivy image ring07c/jlphedge:latest
+trivy image ring07c/jlphedge:1.2.7
 ```
 
 ### 最小化镜像

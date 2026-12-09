@@ -2,7 +2,13 @@
 # JLP Hedge Executor 一键安装脚本
 # 使用方法:
 #   基本安装: curl -fsSL https://jlp.finance/install.sh | sudo -E bash
-#   预配置安装: sudo LICENSE_KEY="xxx" ASTERDEX_API_KEY="xxx" ASTERDEX_API_SECRET="xxx" WALLET_ADDRESS="xxx" bash -c "$(curl -fsSL https://jlp.finance/install.sh)"
+#   预配置安装: sudo LICENSE_KEY="xxx" ASTERDEX_USER_ADDRESS="0x..." ASTERDEX_SIGNER_ADDRESS="0x..." bash -c "$(curl -fsSL https://jlp.finance/install.sh)"
+#
+# AsterDex V3 (EVM) 账户：
+#   ASTERDEX_USER_ADDRESS   EVM 主钱包地址（需先在 AsterDex 入金）
+#   ASTERDEX_SIGNER_ADDRESS API 钱包地址
+#   API 钱包私钥不通过环境变量传入（避免进入 shell 历史）：
+#   安装时在服务器终端隐藏输入，或留空后自行编辑 data/accounts.json。
 
 set -Eeuo pipefail
 
@@ -16,11 +22,15 @@ NC='\033[0m'
 
 # 预设环境变量（可通过命令行传入）
 PRE_LICENSE_KEY="${LICENSE_KEY:-}"
-PRE_API_KEY="${ASTERDEX_API_KEY:-}"
-PRE_API_SECRET="${ASTERDEX_API_SECRET:-}"
-PRE_WALLET_ADDRESS="${WALLET_ADDRESS:-}"
-PRE_DOCKER_IMAGE="${DOCKER_IMAGE:-ring07c/jlphedge:latest}"
-PRE_AUTO_UPDATE="${AUTO_UPDATE:-true}"
+PRE_USER_ADDRESS="${ASTERDEX_USER_ADDRESS:-}"
+PRE_SIGNER_ADDRESS="${ASTERDEX_SIGNER_ADDRESS:-}"
+# 生产只使用固定版本标签，不使用 latest
+DEFAULT_DOCKER_IMAGE="ring07c/jlphedge:1.2.7"
+PRE_DOCKER_IMAGE="${DOCKER_IMAGE:-$DEFAULT_DOCKER_IMAGE}"
+PRE_ALLOW_UNPINNED_IMAGE="${ALLOW_UNPINNED_IMAGE:-false}"
+PRE_AUTO_UPDATE="${AUTO_UPDATE:-false}"
+PRIVATE_KEY_PLACEHOLDER="YOUR_API_WALLET_PRIVATE_KEY"
+PRIVATE_KEY_PROVIDED=false
 PRE_AUTO_UPDATE_INTERVAL="${AUTO_UPDATE_INTERVAL:-300}"
 
 # 拆单配置（可通过命令行传入）
@@ -88,6 +98,58 @@ validate_json_string() {
     fi
 }
 
+validate_evm_address() {
+    local value="$1"
+    local name="$2"
+    if [[ ! "$value" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
+        error_exit "$name must be an EVM address (0x followed by 40 hex characters)"
+    fi
+}
+
+validate_private_key() {
+    # 不回显私钥内容
+    if [[ ! "$1" =~ ^(0x)?[0-9a-fA-F]{64}$ ]]; then
+        error_exit "API wallet private key must be 64 hex characters (optional 0x prefix)"
+    fi
+}
+
+validate_docker_image() {
+    local image="$1"
+    local tag=""
+    local last="${image##*/}"
+    if [[ "$last" == *:* ]]; then
+        tag="${last##*:}"
+    fi
+    if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
+        if is_truthy "$PRE_ALLOW_UNPINNED_IMAGE"; then
+            warn "Warning: DOCKER_IMAGE=$image is not a pinned version tag"
+        else
+            error_exit "DOCKER_IMAGE must use a pinned version tag (e.g. $DEFAULT_DOCKER_IMAGE), not latest. Set ALLOW_UNPINNED_IMAGE=true to override."
+        fi
+    fi
+}
+
+# 从终端读取（兼容 curl | bash：stdin 是脚本本身，不能直接 read）
+read_tty() {
+    local __var="$1"
+    local prompt="$2"
+    local silent="${3:-false}"
+    local input=""
+    # 无控制终端（CI、nohup 等）时按空输入处理
+    if ! { exec 3< /dev/tty; } 2>/dev/null; then
+        printf -v "$__var" '%s' ""
+        return
+    fi
+    if [ "$silent" = true ]; then
+        read -r -s -p "$prompt" input <&3 || true
+        echo
+    else
+        read -r -p "$prompt" input <&3 || true
+    fi
+    exec 3<&-
+    printf -v "$__var" '%s' "$input"
+}
+
 validate_config_values() {
     PRE_AUTO_UPDATE="$(normalize_bool "$PRE_AUTO_UPDATE" "AUTO_UPDATE")"
     PRE_SPLIT_ORDER_ENABLED="$(normalize_bool "$PRE_SPLIT_ORDER_ENABLED" "SPLIT_ORDER_ENABLED")"
@@ -101,9 +163,11 @@ validate_config_values() {
     validate_number "$PRE_MIN_ORDER_SIZE_BTC" "MIN_ORDER_SIZE_BTC"
 
     validate_json_string "$LICENSE_KEY" "LICENSE_KEY"
-    validate_json_string "$ASTERDEX_API_KEY" "ASTERDEX_API_KEY"
-    validate_json_string "$ASTERDEX_API_SECRET" "ASTERDEX_API_SECRET"
-    validate_json_string "$WALLET_ADDRESS" "WALLET_ADDRESS"
+    validate_evm_address "$USER_ADDRESS" "ASTERDEX_USER_ADDRESS"
+    validate_evm_address "$SIGNER_ADDRESS" "ASTERDEX_SIGNER_ADDRESS"
+    if [ "$PRIVATE_KEY_PROVIDED" = true ]; then
+        validate_private_key "$PRIVATE_KEY"
+    fi
 }
 
 # Logo
@@ -304,71 +368,61 @@ configure_env() {
     echo -e "${CYAN}═══════════════════════════════════════════${NC}"
     echo ""
     
-    # 检查是否有预填充配置
-    if [ -n "$PRE_LICENSE_KEY" ] && [ -n "$PRE_API_KEY" ] && [ -n "$PRE_API_SECRET" ] && [ -n "$PRE_WALLET_ADDRESS" ]; then
-        echo -e "${GREEN}✓${NC} Pre-configured credentials detected!"
+    # License Key
+    echo -e "${YELLOW}Step 1/2: License Key${NC}"
+    echo "Get your license key from: https://jlp.finance/settings/license"
+    echo ""
+    if [ -n "$PRE_LICENSE_KEY" ]; then
         LICENSE_KEY="$PRE_LICENSE_KEY"
-        ASTERDEX_API_KEY="$PRE_API_KEY"
-        ASTERDEX_API_SECRET="$PRE_API_SECRET"
-        WALLET_ADDRESS="$PRE_WALLET_ADDRESS"
+        echo -e "${GREEN}✓${NC} License Key: ${LICENSE_KEY:0:8}...${LICENSE_KEY: -4} (pre-configured)"
     else
-        # License Key
-        echo -e "${YELLOW}Step 1/2: License Key${NC}"
-        echo "Get your license key from: https://jlp.finance/settings/license"
-        echo ""
-        if [ -n "$PRE_LICENSE_KEY" ]; then
-            LICENSE_KEY="$PRE_LICENSE_KEY"
-            echo -e "${GREEN}✓${NC} License Key: ${LICENSE_KEY:0:8}...${LICENSE_KEY: -4} (pre-configured)"
-        else
-            read -r -p "Enter your LICENSE_KEY: " LICENSE_KEY
-        fi
-        
-        if [ -z "$LICENSE_KEY" ]; then
-            echo -e "${RED}Error: License key is required${NC}"
-            exit 1
-        fi
-        
-        echo ""
-        
-        # AsterDex API
-        echo -e "${YELLOW}Step 2/2: AsterDex API Credentials${NC}"
-        echo "Get your API keys from: https://www.asterdex.com/en/api-management"
-        echo ""
-        
-        if [ -n "$PRE_API_KEY" ]; then
-            ASTERDEX_API_KEY="$PRE_API_KEY"
-            echo -e "${GREEN}✓${NC} API Key: (pre-configured)"
-        else
-            read -r -p "Enter your ASTERDEX_API_KEY: " ASTERDEX_API_KEY
-        fi
-        
-        if [ -n "$PRE_API_SECRET" ]; then
-            ASTERDEX_API_SECRET="$PRE_API_SECRET"
-            echo -e "${GREEN}✓${NC} API Secret: (pre-configured)"
-        else
-            read -r -s -p "Enter your ASTERDEX_API_SECRET: " ASTERDEX_API_SECRET
-            echo
-        fi
-        
-        if [ -z "$ASTERDEX_API_KEY" ] || [ -z "$ASTERDEX_API_SECRET" ]; then
-            echo -e "${RED}Error: AsterDex API credentials are required${NC}"
-            exit 1
-        fi
-        
-        if [ -n "$PRE_WALLET_ADDRESS" ]; then
-            WALLET_ADDRESS="$PRE_WALLET_ADDRESS"
-        else
-            read -r -p "Enter your Wallet Address: " WALLET_ADDRESS
-        fi
-        
-        if [ -z "$WALLET_ADDRESS" ]; then
-            echo -e "${RED}Error: Wallet address is required${NC}"
-            exit 1
-        fi
+        read_tty LICENSE_KEY "Enter your LICENSE_KEY: "
     fi
-    
+
+    if [ -z "$LICENSE_KEY" ]; then
+        error_exit "License key is required"
+    fi
+
+    echo ""
+
+    # AsterDex V3 (EVM)
+    echo -e "${YELLOW}Step 2/2: AsterDex V3 (EVM) Account${NC}"
+    echo "Main wallet must have deposited on AsterDex first (otherwise V3 returns -5050)."
+    echo "Create an API wallet at: https://www.asterdex.com/en/api-management"
+    echo ""
+
+    if [ -n "$PRE_USER_ADDRESS" ]; then
+        USER_ADDRESS="$PRE_USER_ADDRESS"
+        echo -e "${GREEN}✓${NC} Main wallet: $USER_ADDRESS (pre-configured)"
+    else
+        read_tty USER_ADDRESS "Enter your EVM main wallet address (0x...): "
+    fi
+
+    if [ -n "$PRE_SIGNER_ADDRESS" ]; then
+        SIGNER_ADDRESS="$PRE_SIGNER_ADDRESS"
+        echo -e "${GREEN}✓${NC} API wallet: $SIGNER_ADDRESS (pre-configured)"
+    else
+        read_tty SIGNER_ADDRESS "Enter your API wallet address (0x...): "
+    fi
+
+    if [ -z "$USER_ADDRESS" ] || [ -z "$SIGNER_ADDRESS" ]; then
+        error_exit "Main wallet address and API wallet address are required"
+    fi
+
+    echo "API wallet private key stays on this server only (data/accounts.json, mode 600)."
+    echo "Leave empty to fill it into data/accounts.json yourself later."
+    read_tty PRIVATE_KEY "Enter API wallet private key (hidden, optional): " true
+    if [ -n "$PRIVATE_KEY" ]; then
+        PRIVATE_KEY_PROVIDED=true
+    else
+        PRIVATE_KEY="$PRIVATE_KEY_PLACEHOLDER"
+    fi
+
     validate_config_values
-    
+
+    # 配置文件含 License Key / 私钥，仅所有者可读写
+    umask 077
+
     # 创建 .env 文件
     backup_existing_file "$INSTALL_DIR/.env"
     cat > "$INSTALL_DIR/.env" << EOF
@@ -407,10 +461,10 @@ EOF
       "name": "Main Account",
       "enabled": true,
       "asterdex": {
-        "chain": "solana",
-        "user_address": "$WALLET_ADDRESS",
-        "api_key": "$ASTERDEX_API_KEY",
-        "api_secret": "$ASTERDEX_API_SECRET"
+        "chain": "evm",
+        "user_address": "$USER_ADDRESS",
+        "signer_address": "$SIGNER_ADDRESS",
+        "private_key": "$PRIVATE_KEY"
       },
       "trading": {
         "leverage": 1,
@@ -449,12 +503,11 @@ EOF
   }
 }
 EOF
-    
-    # 如果通过 sudo 运行，修复配置文件权限
-    if [ -n "${SUDO_USER:-}" ]; then
-        chown -R "$SUDO_USER:$SUDO_USER" "$INSTALL_DIR"
-    fi
-    
+
+    chmod 600 "$INSTALL_DIR/.env" "$INSTALL_DIR/data/accounts.json"
+    # 备份文件同样可能含密钥
+    find "$INSTALL_DIR" "$INSTALL_DIR/data" -maxdepth 1 -name '*.bak.*' -exec chmod 600 {} + 2>/dev/null || true
+
     echo -e "${GREEN}✓${NC} Configuration saved to $INSTALL_DIR/.env"
     echo -e "${GREEN}✓${NC} Account config saved to $INSTALL_DIR/data/accounts.json"
 }
@@ -495,19 +548,44 @@ verify_license() {
     fi
 }
 
+# 容器内运行用户 hedge 的 UID（见 Dockerfile: useradd -u 1000 hedge）
+CONTAINER_UID=1000
+
+# data/、logs/ 交给容器用户；accounts.json 为 600，只有所有者能读
+fix_permissions() {
+    if [ -n "${SUDO_USER:-}" ]; then
+        chown -R "$SUDO_USER:$SUDO_USER" "$INSTALL_DIR"
+    fi
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        chown -R "$CONTAINER_UID:$CONTAINER_UID" "$INSTALL_DIR/data" "$INSTALL_DIR/logs" \
+            || warn "Could not chown data/ and logs/ to UID $CONTAINER_UID"
+    elif [ "$(id -u)" -ne "$CONTAINER_UID" ] && [[ "$OS" == "linux" ]]; then
+        warn "data/ is not owned by UID $CONTAINER_UID; the container may not be able to read accounts.json"
+    fi
+}
+
 # 启动服务
 start_service() {
     echo ""
     echo -e "${BLUE}Starting JLP Hedge Executor...${NC}"
     
     cd "$INSTALL_DIR"
-    
-    # 拉取最新镜像
+
+    # 拉取固定版本镜像
     docker pull "$PRE_DOCKER_IMAGE"
-    
+
+    if [ "$PRIVATE_KEY_PROVIDED" != true ]; then
+        EXECUTOR_STARTED=false
+        warn "API wallet private key not set; executor NOT started."
+        echo "  1. Edit $INSTALL_DIR/data/accounts.json and replace $PRIVATE_KEY_PLACEHOLDER"
+        echo "  2. Start: cd $INSTALL_DIR && ${COMPOSE_CMD[*]} up -d"
+        return
+    fi
+
     # 启动服务
     "${COMPOSE_CMD[@]}" up -d
-    
+    EXECUTOR_STARTED=true
+
     echo -e "${GREEN}✓${NC} JLP Hedge Executor started!"
 }
 
@@ -524,7 +602,11 @@ show_completion() {
     echo "  View logs:      cd $INSTALL_DIR && docker compose logs -f"
     echo "  Stop:           cd $INSTALL_DIR && docker compose down"
     echo "  Restart:        cd $INSTALL_DIR && docker compose restart"
+    echo "  Image:          $PRE_DOCKER_IMAGE (change DOCKER_IMAGE in .env to upgrade)"
     echo "  Update:         curl -fsSL https://jlp.finance/update.sh | bash"
+    if [ "${EXECUTOR_STARTED:-false}" != true ]; then
+        echo -e "  ${YELLOW}Status:         not started (fill private key in data/accounts.json first)${NC}"
+    fi
     if is_truthy "$PRE_AUTO_UPDATE"; then
         echo "  Auto update:    enabled (Watchtower checks every ${PRE_AUTO_UPDATE_INTERVAL}s)"
     else
@@ -532,7 +614,7 @@ show_completion() {
     fi
     echo ""
     echo -e "${YELLOW}Configuration:${NC}"
-    echo "  Edit config:    nano $INSTALL_DIR/data/accounts.json"
+    echo "  Edit config:    sudo nano $INSTALL_DIR/data/accounts.json  (owned by UID $CONTAINER_UID, mode 600)"
     echo "  Edit .env:      nano $INSTALL_DIR/.env"
     echo "  Multi-account:  Add more entries to 'accounts' array in accounts.json"
     echo ""
@@ -563,15 +645,19 @@ main() {
     
     check_os
     ensure_root
+    validate_docker_image "$PRE_DOCKER_IMAGE"
     install_docker
     check_docker_compose
     create_install_dir
     download_files
     configure_env
     verify_license
+    fix_permissions
     start_service
     show_completion
 }
 
-# 运行
-main
+# 运行（JLP_INSTALL_SOURCE_ONLY=1 时只加载函数，供测试使用）
+if [ "${JLP_INSTALL_SOURCE_ONLY:-}" != "1" ]; then
+    main
+fi

@@ -4,15 +4,15 @@
 # ===========================================
 #
 # Build:
-#   docker build -t ring07c/jlphedge:latest .
+#   docker build -t ring07c/jlphedge:1.2.7 .
 #
-# Run:
+# Run (data/accounts.json: chain "evm", owned by UID 1000, mode 600):
 #   docker run -d --name jlp-hedge \
 #     -e LICENSE_KEY=JLP-XXXX-XXXX-XXXX-XXXX \
-#     -v $(pwd)/config:/app/config:ro \
+#     -e DOCKER_IMAGE=ring07c/jlphedge:1.2.7 \
 #     -v $(pwd)/data:/app/data \
 #     -v $(pwd)/logs:/app/logs \
-#     ring07c/jlphedge:latest
+#     ring07c/jlphedge:1.2.7
 
 FROM python:3.11-slim AS builder
 
@@ -58,8 +58,9 @@ ENV PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
     APP_VERSION="${APP_VERSION}" \
     GIT_COMMIT="${GIT_COMMIT}" \
-    DOCKER_IMAGE="ring07c/jlphedge:latest" \
-    AUTO_UPDATE="true" \
+    # 实际镜像标签由部署时的 .env / compose 传入；生产默认不自动更新
+    DOCKER_IMAGE="unknown" \
+    AUTO_UPDATE="false" \
     # 默认配置
     LOG_LEVEL=INFO \
     TZ=Asia/Shanghai

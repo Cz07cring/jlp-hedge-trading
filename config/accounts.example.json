@@ -4,10 +4,10 @@
       "name": "Main Account",
       "enabled": true,
       "asterdex": {
-        "chain": "solana",
-        "user_address": "YOUR_SOLANA_WALLET_ADDRESS",
-        "api_key": "YOUR_ASTERDEX_API_KEY",
-        "api_secret": "YOUR_ASTERDEX_API_SECRET"
+        "chain": "evm",
+        "user_address": "0xYOUR_MAIN_WALLET_ADDRESS",
+        "signer_address": "0xYOUR_API_WALLET_ADDRESS",
+        "private_key": "YOUR_API_WALLET_PRIVATE_KEY"
       },
       "trading": {
         "leverage": 1,
@@ -15,7 +15,7 @@
         "min_order_size": {
           "SOL": 0.01,
           "ETH": 0.001,
-          "BTC": 0.0001
+          "BTC": 0.001
         },
         "maker_order": {
           "enabled": true,
