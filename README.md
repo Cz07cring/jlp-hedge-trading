@@ -48,7 +48,7 @@ docker compose logs -f
 #### 📦 Option 2: Quick Install Script
 
 ```bash
-curl -fsSL https://jlp.finance/install.sh | bash
+curl -fsSL https://jlp.finance/install.sh | sudo -E bash
 ```
 
 #### 🐍 Option 3: Python Manual Installation
@@ -196,7 +196,7 @@ docker compose logs -f
 #### 📦 方式二：一键安装脚本
 
 ```bash
-curl -fsSL https://jlp.finance/install.sh | bash
+curl -fsSL https://jlp.finance/install.sh | sudo -E bash
 ```
 
 脚本会自动：检查 Docker → 创建目录 → 下载配置 → 引导填写凭证 → 启动服务

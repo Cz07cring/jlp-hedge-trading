@@ -97,6 +97,17 @@ class FundingRate:
     mark_price: Decimal
 
 
+# 2026-09-01 起 V3 账户/交易接口要求主钱包先完成入金, 未入金返回此错误码
+DEPOSIT_REQUIRED_CODE = -5050
+
+
+def _api_error_message(code: Any, msg: str) -> str:
+    """把交易所错误转成可操作的提示; 其余错误保持原文"""
+    if code == DEPOSIT_REQUIRED_CODE:
+        return f"主钱包未完成入金 (code {DEPOSIT_REQUIRED_CODE}): {msg}。V3 交易接口要求先从主钱包入金"
+    return msg
+
+
 class AsterDexError(Exception):
     """AsterDex API 错误"""
 
@@ -236,9 +247,10 @@ class AsterDexClient:
                                 f"HTTP {response.status_code} {method} {endpoint}: 非 JSON 响应",
                                 code=response.status_code,
                             )
+                        error_code = error_data.get("code", response.status_code)
                         raise AsterDexError(
-                            error_data.get("msg", f"HTTP {response.status_code}"),
-                            code=error_data.get("code", response.status_code)
+                            _api_error_message(error_code, error_data.get("msg", f"HTTP {response.status_code}")),
+                            code=error_code
                         )
 
                     data = response.json()

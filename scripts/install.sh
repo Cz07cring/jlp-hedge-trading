@@ -1,10 +1,10 @@
 #!/bin/bash
 # JLP Hedge Executor 一键安装脚本
-# 使用方法: 
-#   基本安装: sudo bash -c "$(curl -fsSL https://jlp.finance/install.sh)"
-#   预配置安装: sudo LICENSE_KEY="xxx" ASTERDEX_API_KEY="xxx" WALLET_ADDRESS="xxx" bash -c "$(curl -fsSL https://jlp.finance/install.sh)"
+# 使用方法:
+#   基本安装: curl -fsSL https://jlp.finance/install.sh | sudo -E bash
+#   预配置安装: sudo LICENSE_KEY="xxx" ASTERDEX_API_KEY="xxx" ASTERDEX_API_SECRET="xxx" WALLET_ADDRESS="xxx" bash -c "$(curl -fsSL https://jlp.finance/install.sh)"
 
-set -e
+set -Eeuo pipefail
 
 # 颜色定义
 RED='\033[0;31m'
@@ -23,8 +23,88 @@ PRE_DOCKER_IMAGE="${DOCKER_IMAGE:-ring07c/jlphedge:latest}"
 PRE_AUTO_UPDATE="${AUTO_UPDATE:-true}"
 PRE_AUTO_UPDATE_INTERVAL="${AUTO_UPDATE_INTERVAL:-300}"
 
+# 拆单配置（可通过命令行传入）
+PRE_SPLIT_ORDER_ENABLED="${SPLIT_ORDER_ENABLED:-true}"
+PRE_SPLIT_ORDER_THRESHOLD="${SPLIT_ORDER_THRESHOLD:-1500}"
+PRE_SPLIT_ORDER_MIN_VALUE="${SPLIT_ORDER_MIN_VALUE:-300}"
+PRE_SPLIT_ORDER_MAX_VALUE="${SPLIT_ORDER_MAX_VALUE:-800}"
+
+# 最小下单数量（可通过命令行传入）
+PRE_MIN_ORDER_SIZE_SOL="${MIN_ORDER_SIZE_SOL:-8.0}"
+PRE_MIN_ORDER_SIZE_ETH="${MIN_ORDER_SIZE_ETH:-0.1}"
+PRE_MIN_ORDER_SIZE_BTC="${MIN_ORDER_SIZE_BTC:-0.01}"
+
 # 标记是否需要重新登录
 NEED_RELOGIN=false
+COMPOSE_CMD=()
+
+error_exit() {
+    echo -e "${RED}Error: $*${NC}" >&2
+    exit 1
+}
+
+warn() {
+    echo -e "${YELLOW}$*${NC}"
+}
+
+is_truthy() {
+    case "${1:-}" in
+        true|TRUE|True|1|yes|YES|Yes|on|ON|On) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_bool() {
+    local value="$1"
+    local name="$2"
+    case "$value" in
+        true|TRUE|True|1|yes|YES|Yes|on|ON|On) echo "true" ;;
+        false|FALSE|False|0|no|NO|No|off|OFF|Off) echo "false" ;;
+        *) error_exit "$name must be true or false" ;;
+    esac
+}
+
+validate_number() {
+    local value="$1"
+    local name="$2"
+    if [[ ! "$value" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        error_exit "$name must be a positive number"
+    fi
+}
+
+validate_integer() {
+    local value="$1"
+    local name="$2"
+    if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+        error_exit "$name must be a positive integer"
+    fi
+}
+
+validate_json_string() {
+    local value="$1"
+    local name="$2"
+    if [[ "$value" == *\"* || "$value" == *\\* || "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+        error_exit "$name contains unsupported characters"
+    fi
+}
+
+validate_config_values() {
+    PRE_AUTO_UPDATE="$(normalize_bool "$PRE_AUTO_UPDATE" "AUTO_UPDATE")"
+    PRE_SPLIT_ORDER_ENABLED="$(normalize_bool "$PRE_SPLIT_ORDER_ENABLED" "SPLIT_ORDER_ENABLED")"
+
+    validate_integer "$PRE_AUTO_UPDATE_INTERVAL" "AUTO_UPDATE_INTERVAL"
+    validate_number "$PRE_SPLIT_ORDER_THRESHOLD" "SPLIT_ORDER_THRESHOLD"
+    validate_number "$PRE_SPLIT_ORDER_MIN_VALUE" "SPLIT_ORDER_MIN_VALUE"
+    validate_number "$PRE_SPLIT_ORDER_MAX_VALUE" "SPLIT_ORDER_MAX_VALUE"
+    validate_number "$PRE_MIN_ORDER_SIZE_SOL" "MIN_ORDER_SIZE_SOL"
+    validate_number "$PRE_MIN_ORDER_SIZE_ETH" "MIN_ORDER_SIZE_ETH"
+    validate_number "$PRE_MIN_ORDER_SIZE_BTC" "MIN_ORDER_SIZE_BTC"
+
+    validate_json_string "$LICENSE_KEY" "LICENSE_KEY"
+    validate_json_string "$ASTERDEX_API_KEY" "ASTERDEX_API_KEY"
+    validate_json_string "$ASTERDEX_API_SECRET" "ASTERDEX_API_SECRET"
+    validate_json_string "$WALLET_ADDRESS" "WALLET_ADDRESS"
+}
 
 # Logo
 echo -e "${CYAN}"
@@ -40,12 +120,16 @@ echo "==========================================="
 echo ""
 
 # 获取实际用户（即使通过 sudo 运行）
-if [ -n "$SUDO_USER" ]; then
+if [ -n "${SUDO_USER:-}" ]; then
     REAL_USER="$SUDO_USER"
     REAL_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
 else
-    REAL_USER="$USER"
-    REAL_HOME="$HOME"
+    REAL_USER="${USER:-root}"
+    REAL_HOME="${HOME:-/root}"
+fi
+
+if [ -z "${REAL_HOME:-}" ] || [ "$REAL_HOME" = "/" ]; then
+    REAL_HOME="/root"
 fi
 
 # 安装目录（始终安装到实际用户的 home 目录）
@@ -64,6 +148,13 @@ check_os() {
     echo -e "${GREEN}✓${NC} Operating System: $OS"
 }
 
+# Ubuntu 服务器一键安装需要 root；通过 sudo 保留环境变量即可。
+ensure_root() {
+    if [[ "$OS" == "linux" ]] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
+        error_exit "Please run as root. Recommended: curl -fsSL https://jlp.finance/install.sh | sudo -E bash"
+    fi
+}
+
 # 检查并安装 Docker
 install_docker() {
     if command -v docker &> /dev/null; then
@@ -72,17 +163,21 @@ install_docker() {
         echo -e "${YELLOW}Docker not found. Installing...${NC}"
         
         if [[ "$OS" == "linux" ]]; then
+            command -v curl &> /dev/null || error_exit "curl is required to install Docker"
             curl -fsSL https://get.docker.com | sh
             echo -e "${GREEN}✓${NC} Docker installed successfully"
         elif [[ "$OS" == "mac" ]]; then
-            echo -e "${RED}Please install Docker Desktop from: https://www.docker.com/products/docker-desktop${NC}"
-            exit 1
+            error_exit "Please install Docker Desktop from: https://www.docker.com/products/docker-desktop"
         fi
+    fi
+
+    if [[ "$OS" == "linux" ]] && command -v systemctl &> /dev/null; then
+        systemctl enable --now docker >/dev/null 2>&1 || warn "Could not enable/start docker with systemctl; continuing"
     fi
     
     # 确保用户在 docker 组中（仅 Linux）
     if [[ "$OS" == "linux" ]]; then
-        if ! groups "$REAL_USER" | grep -q docker; then
+        if ! groups "$REAL_USER" | grep -qw docker; then
             echo -e "${YELLOW}Adding $REAL_USER to docker group...${NC}"
             usermod -aG docker "$REAL_USER"
             NEED_RELOGIN=true
@@ -91,13 +186,46 @@ install_docker() {
     fi
 }
 
+# 安装 Docker Compose 插件（Ubuntu/Debian）
+install_docker_compose() {
+    if [[ "$OS" != "linux" ]]; then
+        return 1
+    fi
+
+    if command -v apt-get &> /dev/null; then
+        echo -e "${YELLOW}Docker Compose not found. Installing docker-compose-plugin...${NC}"
+        apt-get update
+        apt-get install -y docker-compose-plugin
+        return 0
+    fi
+
+    return 1
+}
+
 # 检查 Docker Compose
 check_docker_compose() {
-    if command -v docker-compose &> /dev/null || docker compose version &> /dev/null; then
+    if docker compose version &> /dev/null; then
+        COMPOSE_CMD=(docker compose)
+        echo -e "${GREEN}✓${NC} Docker Compose plugin is available"
+        return
+    fi
+
+    if command -v docker-compose &> /dev/null; then
+        COMPOSE_CMD=(docker-compose)
         echo -e "${GREEN}✓${NC} Docker Compose is available"
+        return
+    fi
+
+    install_docker_compose || error_exit "Docker Compose not found and could not be installed automatically"
+
+    if docker compose version &> /dev/null; then
+        COMPOSE_CMD=(docker compose)
+        echo -e "${GREEN}✓${NC} Docker Compose plugin installed"
+    elif command -v docker-compose &> /dev/null; then
+        COMPOSE_CMD=(docker-compose)
+        echo -e "${GREEN}✓${NC} Docker Compose installed"
     else
-        echo -e "${RED}Error: Docker Compose not found${NC}"
-        exit 1
+        error_exit "Docker Compose installation finished but compose is still unavailable"
     fi
 }
 
@@ -105,24 +233,27 @@ check_docker_compose() {
 create_install_dir() {
     if [ -d "$INSTALL_DIR" ]; then
         echo -e "${YELLOW}Directory $INSTALL_DIR already exists${NC}"
-        read -p "Overwrite? (y/n): " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            echo "Installation cancelled"
-            exit 1
-        fi
-        rm -rf "$INSTALL_DIR"
+        echo "Existing data will be preserved. Config files are backed up before replacement."
     fi
     
     mkdir -p "$INSTALL_DIR/data"
     mkdir -p "$INSTALL_DIR/logs"
     
     # 如果通过 sudo 运行，修复目录权限
-    if [ -n "$SUDO_USER" ]; then
+    if [ -n "${SUDO_USER:-}" ]; then
         chown -R "$SUDO_USER:$SUDO_USER" "$INSTALL_DIR"
     fi
     
     echo -e "${GREEN}✓${NC} Created directory: $INSTALL_DIR"
+}
+
+backup_existing_file() {
+    local file="$1"
+    if [ -f "$file" ]; then
+        local backup="${file}.bak.$(date +%Y%m%d%H%M%S)"
+        cp "$file" "$backup"
+        echo -e "${YELLOW}Backed up existing $(basename "$file") to $(basename "$backup")${NC}"
+    fi
 }
 
 # 下载配置文件
@@ -130,6 +261,7 @@ download_files() {
     echo -e "${BLUE}Downloading configuration files...${NC}"
     
     # 下载 docker-compose.yml
+    backup_existing_file "$INSTALL_DIR/docker-compose.yml"
     cat > "$INSTALL_DIR/docker-compose.yml" << EOF
 services:
   jlp-hedge:
@@ -148,7 +280,7 @@ services:
         max-file: "3"
 EOF
 
-    if [ "$PRE_AUTO_UPDATE" = "true" ]; then
+    if is_truthy "$PRE_AUTO_UPDATE"; then
         cat >> "$INSTALL_DIR/docker-compose.yml" << EOF
 
   watchtower:
@@ -173,7 +305,7 @@ configure_env() {
     echo ""
     
     # 检查是否有预填充配置
-    if [ -n "$PRE_LICENSE_KEY" ] && [ -n "$PRE_API_KEY" ] && [ -n "$PRE_API_SECRET" ]; then
+    if [ -n "$PRE_LICENSE_KEY" ] && [ -n "$PRE_API_KEY" ] && [ -n "$PRE_API_SECRET" ] && [ -n "$PRE_WALLET_ADDRESS" ]; then
         echo -e "${GREEN}✓${NC} Pre-configured credentials detected!"
         LICENSE_KEY="$PRE_LICENSE_KEY"
         ASTERDEX_API_KEY="$PRE_API_KEY"
@@ -188,7 +320,7 @@ configure_env() {
             LICENSE_KEY="$PRE_LICENSE_KEY"
             echo -e "${GREEN}✓${NC} License Key: ${LICENSE_KEY:0:8}...${LICENSE_KEY: -4} (pre-configured)"
         else
-            read -p "Enter your LICENSE_KEY: " LICENSE_KEY
+            read -r -p "Enter your LICENSE_KEY: " LICENSE_KEY
         fi
         
         if [ -z "$LICENSE_KEY" ]; then
@@ -200,21 +332,22 @@ configure_env() {
         
         # AsterDex API
         echo -e "${YELLOW}Step 2/2: AsterDex API Credentials${NC}"
-        echo "Get your API keys from: https://www.asterdex.com/api-management"
+        echo "Get your API keys from: https://www.asterdex.com/en/api-management"
         echo ""
         
         if [ -n "$PRE_API_KEY" ]; then
             ASTERDEX_API_KEY="$PRE_API_KEY"
             echo -e "${GREEN}✓${NC} API Key: (pre-configured)"
         else
-            read -p "Enter your ASTERDEX_API_KEY: " ASTERDEX_API_KEY
+            read -r -p "Enter your ASTERDEX_API_KEY: " ASTERDEX_API_KEY
         fi
         
         if [ -n "$PRE_API_SECRET" ]; then
             ASTERDEX_API_SECRET="$PRE_API_SECRET"
             echo -e "${GREEN}✓${NC} API Secret: (pre-configured)"
         else
-            read -p "Enter your ASTERDEX_API_SECRET: " ASTERDEX_API_SECRET
+            read -r -s -p "Enter your ASTERDEX_API_SECRET: " ASTERDEX_API_SECRET
+            echo
         fi
         
         if [ -z "$ASTERDEX_API_KEY" ] || [ -z "$ASTERDEX_API_SECRET" ]; then
@@ -225,7 +358,7 @@ configure_env() {
         if [ -n "$PRE_WALLET_ADDRESS" ]; then
             WALLET_ADDRESS="$PRE_WALLET_ADDRESS"
         else
-            read -p "Enter your Wallet Address: " WALLET_ADDRESS
+            read -r -p "Enter your Wallet Address: " WALLET_ADDRESS
         fi
         
         if [ -z "$WALLET_ADDRESS" ]; then
@@ -234,7 +367,10 @@ configure_env() {
         fi
     fi
     
+    validate_config_values
+    
     # 创建 .env 文件
+    backup_existing_file "$INSTALL_DIR/.env"
     cat > "$INSTALL_DIR/.env" << EOF
 # JLP Hedge Executor Configuration
 # Generated by install script on $(date)
@@ -249,9 +385,21 @@ AUTO_UPDATE_INTERVAL=$PRE_AUTO_UPDATE_INTERVAL
 # Logging
 LOG_LEVEL=INFO
 TZ=Asia/Shanghai
+
+# Order Splitting Config
+SPLIT_ORDER_ENABLED=$PRE_SPLIT_ORDER_ENABLED
+SPLIT_ORDER_THRESHOLD=$PRE_SPLIT_ORDER_THRESHOLD
+SPLIT_ORDER_MIN_VALUE=$PRE_SPLIT_ORDER_MIN_VALUE
+SPLIT_ORDER_MAX_VALUE=$PRE_SPLIT_ORDER_MAX_VALUE
+
+# Min Order Size
+MIN_ORDER_SIZE_SOL=$PRE_MIN_ORDER_SIZE_SOL
+MIN_ORDER_SIZE_ETH=$PRE_MIN_ORDER_SIZE_ETH
+MIN_ORDER_SIZE_BTC=$PRE_MIN_ORDER_SIZE_BTC
 EOF
     
     # 创建 accounts.json 配置文件（放在 data 目录）
+    backup_existing_file "$INSTALL_DIR/data/accounts.json"
     cat > "$INSTALL_DIR/data/accounts.json" << EOF
 {
   "accounts": [
@@ -268,18 +416,18 @@ EOF
         "leverage": 1,
         "slippage": 0.001,
         "min_order_size": {
-          "SOL": 0.01,
-          "ETH": 0.001,
-          "BTC": 0.0001
+          "SOL": $PRE_MIN_ORDER_SIZE_SOL,
+          "ETH": $PRE_MIN_ORDER_SIZE_ETH,
+          "BTC": $PRE_MIN_ORDER_SIZE_BTC
         },
         "maker_order": {
           "enabled": true,
           "order_timeout": 5.0,
           "total_timeout": 600,
-          "split_order_enabled": true,
-          "split_order_threshold": 1500.0,
-          "split_order_min_value": 300.0,
-          "split_order_max_value": 800.0
+          "split_order_enabled": $PRE_SPLIT_ORDER_ENABLED,
+          "split_order_threshold": $PRE_SPLIT_ORDER_THRESHOLD,
+          "split_order_min_value": $PRE_SPLIT_ORDER_MIN_VALUE,
+          "split_order_max_value": $PRE_SPLIT_ORDER_MAX_VALUE
         }
       }
     }
@@ -303,7 +451,7 @@ EOF
 EOF
     
     # 如果通过 sudo 运行，修复配置文件权限
-    if [ -n "$SUDO_USER" ]; then
+    if [ -n "${SUDO_USER:-}" ]; then
         chown -R "$SUDO_USER:$SUDO_USER" "$INSTALL_DIR"
     fi
     
@@ -311,14 +459,33 @@ EOF
     echo -e "${GREEN}✓${NC} Account config saved to $INSTALL_DIR/data/accounts.json"
 }
 
+# 生成并保存 device_id
+generate_device_id() {
+    DEVICE_ID_FILE="$INSTALL_DIR/data/.device_id"
+    
+    if [ -f "$DEVICE_ID_FILE" ]; then
+        DEVICE_ID=$(cat "$DEVICE_ID_FILE")
+        return
+    fi
+    
+    local machine_id
+    machine_id="$(cat /etc/machine-id 2>/dev/null || hostname || echo unknown)"
+    DEVICE_ID=$(printf "%s" "$(hostname)-$(uname -m)-$machine_id" | sha256sum | cut -c1-32)
+    
+    echo "$DEVICE_ID" > "$DEVICE_ID_FILE"
+    echo -e "${GREEN}✓${NC} Device ID generated: ${DEVICE_ID:0:8}..."
+}
+
 # 验证 License
 verify_license() {
     echo ""
     echo -e "${BLUE}Verifying license...${NC}"
     
+    generate_device_id
+    
     RESPONSE=$(curl -s -X POST "https://jlp.finance/api/hedge/verify" \
         -H "Content-Type: application/json" \
-        -d "{\"license_key\": \"$LICENSE_KEY\", \"device_id\": \"install-script\"}" 2>/dev/null || echo '{"valid":false}')
+        -d "{\"license_key\": \"$LICENSE_KEY\", \"device_id\": \"$DEVICE_ID\"}" 2>/dev/null || echo '{"valid":false}')
     
     if echo "$RESPONSE" | grep -q '"valid":true'; then
         echo -e "${GREEN}✓${NC} License verified successfully!"
@@ -339,11 +506,7 @@ start_service() {
     docker pull "$PRE_DOCKER_IMAGE"
     
     # 启动服务
-    if command -v docker-compose &> /dev/null; then
-        docker-compose up -d
-    else
-        docker compose up -d
-    fi
+    "${COMPOSE_CMD[@]}" up -d
     
     echo -e "${GREEN}✓${NC} JLP Hedge Executor started!"
 }
@@ -362,7 +525,7 @@ show_completion() {
     echo "  Stop:           cd $INSTALL_DIR && docker compose down"
     echo "  Restart:        cd $INSTALL_DIR && docker compose restart"
     echo "  Update:         curl -fsSL https://jlp.finance/update.sh | bash"
-    if [ "$PRE_AUTO_UPDATE" = "true" ]; then
+    if is_truthy "$PRE_AUTO_UPDATE"; then
         echo "  Auto update:    enabled (Watchtower checks every ${PRE_AUTO_UPDATE_INTERVAL}s)"
     else
         echo "  Auto update:    disabled"
@@ -399,6 +562,7 @@ main() {
     echo ""
     
     check_os
+    ensure_root
     install_docker
     check_docker_compose
     create_install_dir
