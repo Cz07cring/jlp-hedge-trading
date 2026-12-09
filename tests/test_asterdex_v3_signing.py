@@ -277,6 +277,42 @@ class V3ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.order_calls(calls)), 1)
 
 
+class DepositRequiredResponse:
+    status_code = 400
+    text = '{"code":-5050,"msg":"This function can only be used after deposit"}'
+
+    def json(self):
+        return {"code": -5050, "msg": "This function can only be used after deposit"}
+
+
+class DepositRequiredAsyncClient(CapturingAsyncClient):
+    async def post(self, url, content=None, data=None, headers=None):
+        CapturingAsyncClient.captured = {"url": url}
+        return DepositRequiredResponse()
+
+
+@unittest.skipUnless(HAS_ETH, "eth-account 未安装，跳过 v3 签名测试")
+class V3DepositRequiredTests(unittest.IsolatedAsyncioTestCase):
+    async def test_deposit_required_error_is_explained_and_not_retried(self):
+        account = Account.create()
+        client = AsterDexClient(
+            user_address=USER_ADDRESS,
+            signer_address=account.address,
+            private_key=account.key.hex(),
+            chain="evm",
+        )
+
+        with patch("clients.asterdex_client.httpx.AsyncClient", DepositRequiredAsyncClient), patch(
+            "clients.asterdex_client.asyncio.sleep", no_sleep
+        ):
+            with self.assertRaises(AsterDexError) as ctx:
+                await client._request("POST", "/fapi/v3/order", {"symbol": "BTCUSDT"})
+
+        self.assertEqual(ctx.exception.code, -5050)
+        self.assertIn("入金", ctx.exception.message)
+        self.assertIn("after deposit", ctx.exception.message)
+
+
 class V1OrderParamsTests(unittest.IsolatedAsyncioTestCase):
     async def test_v1_does_not_query_position_mode_and_keeps_reduce_only(self):
         client = AsterDexClient(

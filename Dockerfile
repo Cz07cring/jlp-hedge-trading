@@ -24,15 +24,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# 复制依赖文件并安装
+# 依赖装进独立 venv (不用 --user, 运行用户 hedge 的家目录不会被搜索)
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 
 # ===========================================
 # Production Stage
 # ===========================================
 FROM python:3.11-slim
+
+# pgrep 供 HEALTHCHECK 使用 (slim 镜像默认不带 procps)
+RUN apt-get update && apt-get install -y --no-install-recommends procps \
+    && rm -rf /var/lib/apt/lists/*
 
 ARG APP_VERSION=dev
 ARG GIT_COMMIT=unknown
@@ -49,7 +55,7 @@ LABEL description="JLP Delta Neutral Hedge Executor"
 # 设置环境变量
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PATH="/home/hedge/.local/bin:$PATH" \
+    PATH="/opt/venv/bin:$PATH" \
     APP_VERSION="${APP_VERSION}" \
     GIT_COMMIT="${GIT_COMMIT}" \
     DOCKER_IMAGE="ring07c/jlphedge:latest" \
@@ -64,8 +70,8 @@ RUN useradd -m -u 1000 hedge
 # 设置工作目录
 WORKDIR /app
 
-# 从 builder 复制已安装的依赖
-COPY --from=builder /root/.local /home/hedge/.local
+# 从 builder 复制已安装的依赖 venv
+COPY --from=builder /opt/venv /opt/venv
 
 # 复制应用代码（排除 .dockerignore 中的文件）
 COPY --chown=hedge:hedge . .
