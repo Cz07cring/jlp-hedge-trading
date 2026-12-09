@@ -5,9 +5,14 @@
 # Quick Start:
 #   1. Create directories: mkdir -p data logs
 #   2. Copy config: cp config/accounts.example.json data/accounts.json
-#   3. Edit data/accounts.json with your credentials
+#   3. Edit data/accounts.json: chain "evm", user_address (main wallet, 0x...),
+#      signer_address + private_key (API wallet). Then: chmod 600 data/accounts.json
+#      and make data/ readable by container UID 1000: sudo chown -R 1000:1000 data logs
 #   4. Create .env file with LICENSE_KEY
 #   5. Run: docker compose up -d
+#
+# 生产只用固定版本镜像（不要用 latest），自动更新默认关闭。
+# 需要 Watchtower 自动更新时显式启用: docker compose --profile auto-update up -d
 #
 # Or use the config generator at: https://jlp.finance/download
 #
@@ -22,7 +27,7 @@ version: '3.8'
 services:
   jlp-hedge:
     # 使用官方镜像
-    image: ${DOCKER_IMAGE:-ring07c/jlphedge:latest}
+    image: ${DOCKER_IMAGE:-ring07c/jlphedge:1.2.7}
     container_name: jlp-hedge-executor
     restart: unless-stopped
     
@@ -41,8 +46,8 @@ services:
       # ===== 必填配置 =====
       # License Key（从 https://jlp.finance/settings/license 获取）
       - LICENSE_KEY=${LICENSE_KEY:?LICENSE_KEY is required}
-      - DOCKER_IMAGE=${DOCKER_IMAGE:-ring07c/jlphedge:latest}
-      - AUTO_UPDATE=${AUTO_UPDATE:-true}
+      - DOCKER_IMAGE=${DOCKER_IMAGE:-ring07c/jlphedge:1.2.7}
+      - AUTO_UPDATE=${AUTO_UPDATE:-false}
       
       # ===== 云端配置（可选）=====
       # SaaS 平台地址（License 验证、数据同步）
@@ -107,7 +112,9 @@ services:
       retries: 3
       start_period: 60s
 
+  # 仅在显式 --profile auto-update 时启动
   watchtower:
+    profiles: ["auto-update"]
     image: containrrr/watchtower:latest
     container_name: jlp-hedge-watchtower
     restart: unless-stopped

@@ -99,9 +99,11 @@ class EquityReporter:
             try:
                 client = AsterDexClient(
                     user_address=asterdex_config.get("user_address", ""),
+                    signer_address=asterdex_config.get("signer_address"),
+                    private_key=asterdex_config.get("private_key"),
                     api_key=asterdex_config.get("api_key", ""),
                     api_secret=asterdex_config.get("api_secret", ""),
-                    chain=asterdex_config.get("chain", "solana"),
+                    chain=asterdex_config.get("chain", "evm"),
                     base_url=asterdex_config.get("base_url", "https://fapi.asterdex.com"),
                 )
 

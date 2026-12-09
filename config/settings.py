@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import json
 import logging
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Dict, List, Any, Optional
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
+
+_EVM_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
 def get_env(key: str, default: Any = None, cast_type: type = str) -> Any:
@@ -101,6 +104,24 @@ class AsterDexConfig:
     # 链类型
     chain: str = "evm"
 
+    def validate_for_deployment(self, account_name: str) -> None:
+        """
+        新版执行器只接受 EVM (AsterDex V3) 账户。
+        Solana/HMAC 代码路径保留但不再允许新部署; 错误信息不包含私钥。
+        """
+        prefix = f"账户 {account_name}"
+        if (self.chain or "").lower() != "evm":
+            raise ValueError(
+                f"{prefix}: 新版执行器只支持 chain=evm (AsterDex V3)，收到 chain={self.chain}。"
+                f"请改用 EVM 主钱包 + API 钱包配置，或把该账户设为 enabled=false"
+            )
+        for field_name in ("user_address", "signer_address"):
+            value = getattr(self, field_name) or ""
+            if not _EVM_ADDRESS.match(value):
+                raise ValueError(f"{prefix}: {field_name} 必须是 0x 开头的 40 位十六进制 EVM 地址")
+        if not self.private_key:
+            raise ValueError(f"{prefix}: 缺少 private_key (API 钱包私钥，只写在服务器上)")
+
     def is_hmac_mode(self) -> bool:
         """是否使用 HMAC 签名模式"""
         # 与 AsterDexSigner 一致: evm 一律 EIP-712, 即使残留了 api_key
@@ -133,12 +154,16 @@ class AccountConfig:
             maker_order=maker_order,
         )
 
-        return cls(
+        account = cls(
             name=data.get("name", "未命名"),
             enabled=data.get("enabled", True),
             asterdex=AsterDexConfig(**data.get("asterdex", {})),
             trading=trading,
         )
+        # 只校验启用的账户: 禁用的旧格式账户可以留在文件里, 不影响启动
+        if account.enabled:
+            account.asterdex.validate_for_deployment(account.name)
+        return account
 
 
 @dataclass

@@ -82,7 +82,7 @@ python main.py
 | `SPLIT_ORDER_THRESHOLD` | ❌ | `1500` | Split threshold in USD |
 | `SPLIT_ORDER_MIN_VALUE` | ❌ | `300` | Minimum order value in USD |
 | `SPLIT_ORDER_MAX_VALUE` | ❌ | `800` | Maximum order value in USD |
-| `MIN_ORDER_SIZE_SOL` | ❌ | `8.0` | Minimum SOL order quantity |
+| `MIN_ORDER_SIZE_SOL` | ❌ | `8.0` | Minimum SOL hedge-leg order quantity (contracts) |
 | `MIN_ORDER_SIZE_ETH` | ❌ | `0.1` | Minimum ETH order quantity |
 | `MIN_ORDER_SIZE_BTC` | ❌ | `0.01` | Minimum BTC order quantity |
 
@@ -94,10 +94,10 @@ python main.py
     "name": "Main Account",
     "enabled": true,
     "asterdex": {
-      "chain": "solana",
-      "user_address": "YOUR_WALLET_ADDRESS",
-      "api_key": "YOUR_API_KEY",
-      "api_secret": "YOUR_API_SECRET"
+      "chain": "evm",
+      "user_address": "0xYOUR_MAIN_WALLET_ADDRESS",
+      "signer_address": "0xYOUR_API_WALLET_ADDRESS",
+      "private_key": "YOUR_API_WALLET_PRIVATE_KEY"
     },
     "trading": {
       "leverage": 1,
@@ -115,6 +115,8 @@ python main.py
   }
 }
 ```
+
+AsterDex V3 only accepts `chain: "evm"` accounts: `user_address` is the EVM main wallet (it must have deposited on AsterDex first, otherwise V3 returns `-5050`); `signer_address` / `private_key` are the API wallet used for EIP-712 signing. Keep the private key only in `data/accounts.json` on your server (`chmod 600`). Accounts with `chain: "solana"` are rejected at startup.
 
 💡 **Tip**: Use the [Config Generator](https://jlp.finance/download) to easily create your configuration.
 
@@ -232,7 +234,7 @@ python main.py
 | `SPLIT_ORDER_THRESHOLD` | ❌ | `1500` | 拆单阈值（USD） |
 | `SPLIT_ORDER_MIN_VALUE` | ❌ | `300` | 单笔最小金额（USD） |
 | `SPLIT_ORDER_MAX_VALUE` | ❌ | `800` | 单笔最大金额（USD） |
-| `MIN_ORDER_SIZE_SOL` | ❌ | `8.0` | SOL 最小下单数量 |
+| `MIN_ORDER_SIZE_SOL` | ❌ | `8.0` | SOL 对冲腿最小下单数量（合约） |
 | `MIN_ORDER_SIZE_ETH` | ❌ | `0.1` | ETH 最小下单数量 |
 | `MIN_ORDER_SIZE_BTC` | ❌ | `0.01` | BTC 最小下单数量 |
 
@@ -244,10 +246,10 @@ python main.py
     "name": "主账户",
     "enabled": true,
     "asterdex": {
-      "chain": "solana",
-      "user_address": "你的钱包地址",
-      "api_key": "你的 API Key",
-      "api_secret": "你的 API Secret"
+      "chain": "evm",
+      "user_address": "0x你的主钱包地址",
+      "signer_address": "0x你的 API 钱包地址",
+      "private_key": "你的 API 钱包私钥"
     },
     "trading": {
       "leverage": 1,
@@ -265,6 +267,8 @@ python main.py
   }
 }
 ```
+
+AsterDex V3 只接受 `chain: "evm"` 账户：`user_address` 是 EVM 主钱包（必须先在 AsterDex 入金，否则 V3 返回 `-5050`）；`signer_address` / `private_key` 是用于 EIP-712 签名的 API 钱包。私钥只保存在服务器的 `data/accounts.json`（`chmod 600`）。`chain: "solana"` 的账户启动时直接报错。
 
 💡 **提示**：访问 [配置生成器](https://jlp.finance/download) 一键生成完整配置。
 
