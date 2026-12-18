@@ -86,6 +86,9 @@ python main.py
 | `MIN_ORDER_SIZE_ETH` | ❌ | `0.1` | Minimum ETH order quantity |
 | `MIN_ORDER_SIZE_BTC` | ❌ | `0.01` | Minimum BTC order quantity |
 
+> Defaults above are what `install.sh` and the jlp.finance deploy page write. If neither an environment variable nor `accounts.json` sets a value, the code falls back to: split threshold/min/max `500` / `100` / `300` USD, minimum order size SOL `0.01` / ETH `0.001` / BTC `0.0001`.
+> `HEDGE_API_URL` overrides `global.hedge_api_url` in `accounts.json` only when non-empty. Order quantities are rounded **down** to the symbol precision.
+
 ### Configuration
 
 ```json
@@ -237,6 +240,10 @@ python main.py
 | `MIN_ORDER_SIZE_SOL` | ❌ | `8.0` | SOL 对冲腿最小下单数量（合约） |
 | `MIN_ORDER_SIZE_ETH` | ❌ | `0.1` | ETH 最小下单数量 |
 | `MIN_ORDER_SIZE_BTC` | ❌ | `0.01` | BTC 最小下单数量 |
+
+> 上表默认值是 `install.sh` 和 jlp.finance 部署页写入的值。环境变量和 `accounts.json` 都没设置时，代码内置回退值为：拆单阈值/最小/最大 `500` / `100` / `300` USD，最小下单量 SOL `0.01` / ETH `0.001` / BTC `0.0001`。
+> `HEDGE_API_URL` 非空时才覆盖 `accounts.json` 的 `global.hedge_api_url`。下单数量按精度**向下**取整。
+> 可选的净值报告脚本 `scripts/run_reporter.py` 需额外安装 `pip install -r requirements-reporter.txt`，交易镜像不包含这些依赖。
 
 ### 配置说明
 
