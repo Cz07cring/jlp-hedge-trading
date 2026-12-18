@@ -22,8 +22,6 @@
 # Stop:
 #   docker compose down
 
-version: '3.8'
-
 services:
   jlp-hedge:
     # 使用官方镜像
