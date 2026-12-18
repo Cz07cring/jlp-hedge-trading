@@ -186,6 +186,7 @@ class HedgeBot:
                 global_config=config.global_config,
                 cloud_client=account_cloud_client or self.cloud_client,
                 data_reporter=account_data_reporter or self.data_reporter,
+                license_manager=self.license_manager if self.cloud_enabled else None,
             )
             try:
                 await strategy.initialize()

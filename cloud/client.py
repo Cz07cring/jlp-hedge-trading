@@ -148,13 +148,22 @@ class CloudClient:
             
             if resp.status_code == 200:
                 return resp.json()
-            else:
-                logger.error(f"License 验证失败: HTTP {resp.status_code}")
-                return {"valid": False, "error": f"HTTP {resp.status_code}"}
-                
+            # 5xx / 429 是服务端暂时故障, 不代表 License 失效
+            transient = resp.status_code >= 500 or resp.status_code == 429
+            logger.error(f"License 验证失败: HTTP {resp.status_code}")
+            result = {"valid": False, "error": f"HTTP {resp.status_code}", "transient": transient}
+            if not transient:
+                try:
+                    body = resp.json()
+                    if isinstance(body, dict) and body.get("error"):
+                        result["error"] = body["error"]
+                except Exception:
+                    pass
+            return result
+
         except Exception as e:
             logger.error(f"License 验证异常: {e}")
-            return {"valid": False, "error": str(e)}
+            return {"valid": False, "error": str(e), "transient": True}
     
     # ========== 数据上报 API ==========
     

@@ -33,6 +33,8 @@ class LicenseManager:
         self.cloud_config: Dict[str, Any] = {}
         self._last_check: Optional[datetime] = None
         self._check_interval = timedelta(hours=1)  # 1小时检查一次
+        self._retry_interval = timedelta(minutes=5)  # 暂时故障后的重试间隔
+        self._retry_soon = False
         self._background_task: Optional[asyncio.Task] = None
     
     async def verify(self) -> bool:
@@ -60,23 +62,37 @@ class LicenseManager:
                     )
                 
                 self._last_check = datetime.now()
-                
+                self._retry_soon = False
+
                 logger.info(f"License 验证成功: {self.plan_type} 计划")
                 if self.expires_at:
                     logger.info(f"有效期至: {self.expires_at}")
                 
                 return True
-            else:
-                self.is_valid = False
-                error = result.get("error", "Unknown error")
-                logger.error(f"License 验证失败: {error}")
-                return False
-                
+            error = result.get("error", "Unknown error")
+            if result.get("transient") and self._last_check is not None:
+                # 之前验证过: 网络 / 服务端暂时故障时保持上次结果, 尽快重试
+                self._retry_soon = True
+                logger.warning(f"License 验证暂时失败 ({error}), 保持上次结果, 稍后重试")
+                return self.is_valid
+
+            self.is_valid = False
+            self._retry_soon = bool(result.get("transient"))
+            logger.error(f"License 验证失败: {error}")
+            return False
+
         except Exception as e:
             logger.error(f"License 验证异常: {e}")
-            self.is_valid = False
-            return False
+            if self._last_check is None:
+                self.is_valid = False
+            self._retry_soon = True
+            return self.is_valid
     
+    def next_check_delay(self) -> float:
+        """距下次检查的秒数: 暂时故障后 5 分钟, 否则 1 小时"""
+        interval = self._retry_interval if self._retry_soon else self._check_interval
+        return interval.total_seconds()
+
     def needs_refresh(self) -> bool:
         """检查是否需要刷新验证"""
         if not self._last_check:
@@ -116,9 +132,9 @@ class LicenseManager:
         """后台验证循环"""
         while True:
             try:
-                await asyncio.sleep(self._check_interval.total_seconds())
-                
-                if self.needs_refresh():
+                await asyncio.sleep(self.next_check_delay())
+
+                if self._retry_soon or self.needs_refresh():
                     logger.debug("执行定期 License 验证...")
                     await self.verify()
                     
