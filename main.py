@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from config.settings import load_config, get_config
 from strategies.delta_neutral import DeltaNeutralStrategy
+from clients.asterdex_client import AsterDexError, DEPOSIT_REQUIRED_CODE
 
 # 云端模块
 from cloud.client import CloudClient, CloudConfig
@@ -179,7 +180,16 @@ class HedgeBot:
                 cloud_client=account_cloud_client or self.cloud_client,
                 data_reporter=account_data_reporter or self.data_reporter,
             )
-            await strategy.initialize()
+            try:
+                await strategy.initialize()
+            except AsterDexError as e:
+                if e.code != DEPOSIT_REQUIRED_CODE:
+                    raise
+                logger.error("=" * 60)
+                logger.error(f"  账户 [{account.name}] 主钱包需先入金 (code {DEPOSIT_REQUIRED_CODE})")
+                logger.error("  请先在 AsterDex 从主钱包 (user_address) 入金, 再重启执行器")
+                logger.error("=" * 60)
+                return False
             self.strategies.append(strategy)
 
         logger.info("=" * 60)
@@ -404,7 +414,8 @@ async def main():
     bot = HedgeBot()
 
     if not await bot.initialize():
-        return
+        # 非 0 退出码: 配合 compose 的 restart: on-failure:5, 有限次重试后停住
+        return 1
 
     if args.status:
         import json
@@ -414,7 +425,8 @@ async def main():
         await bot.run_once()
     else:
         await bot.run()
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))
