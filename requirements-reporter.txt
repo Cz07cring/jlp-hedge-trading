@@ -1,0 +1,5 @@
+# 可选: 本地净值报告脚本 scripts/run_reporter.py 的额外依赖, 不进交易镜像
+-r requirements.txt
+pandas>=2.0.0
+matplotlib>=3.7.0
+seaborn>=0.12.0

@@ -1,30 +1,12 @@
 # ===========================================
-# JLP Hedge Trading - Python Dependencies
+# JLP Hedge Trading - 运行时依赖 (进 Docker 镜像)
 # ===========================================
+# 只放 python main.py 实际 import 的包, 版本固定, 升级时改这里并重跑测试。
+# tests/test_runtime_requirements.py 会检查运行时代码的第三方 import 都在这里。
 
-# HTTP 客户端
-httpx>=0.25.0
+# HTTP 客户端 (交易所 / 对冲 API / SaaS)
+httpx==0.29.0
 
-# Web3 签名 (EVM)
-web3>=6.0.0
-eth-account>=0.10.0
-
-# Solana HMAC 签名
-pynacl>=1.5.0
-
-# 数据验证
-pydantic>=2.0.0
-
-# 异步调度
-asyncio-throttle>=1.0.0
-
-# 日志（可选，使用标准 logging 也可）
-# loguru>=0.7.0
-
-# 净值报告 (可选)
-pandas>=2.0.0
-matplotlib>=3.7.0
-seaborn>=0.12.0
-
-# 配置解析
-python-dotenv>=1.0.0
+# AsterDex V3 EIP-712 签名
+web3==8.0.0
+eth-account==0.14.0
