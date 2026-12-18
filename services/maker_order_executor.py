@@ -275,6 +275,48 @@ class MakerOrderExecutor:
             logger.warning(f"查询订单状态失败: {e}")
             return "UNKNOWN", Decimal("0")
 
+    async def _position_size(
+        self,
+        trading_pair: str,
+        position_side: PositionSide,
+    ) -> Optional[Decimal]:
+        """当前该方向持仓的绝对数量; 查询失败返回 None"""
+        try:
+            positions = await self.client.get_positions(trading_pair)
+        except Exception as e:
+            logger.warning(f"[Maker] {trading_pair} 查询持仓失败: {e}")
+            return None
+        return sum(
+            (
+                abs(p.quantity)
+                for p in positions
+                if p.symbol == trading_pair and p.position_side == position_side.value
+            ),
+            Decimal("0"),
+        )
+
+    async def _reconcile_vanished_order(
+        self,
+        trading_pair: str,
+        side: OrderSide,
+        position_side: PositionSide,
+        start_size: Optional[Decimal],
+        total_filled: Decimal,
+        remaining: Decimal,
+    ) -> Optional[Decimal]:
+        """
+        订单在交易所查不到时 (已成交、已撤或 GTX 过期被清理都有可能),
+        按本轮开始以来的持仓变化算出这张单的实际成交量。无法确认时返回 None。
+        """
+        if start_size is None:
+            return None
+        current = await self._position_size(trading_pair, position_side)
+        if current is None:
+            return None
+        # SELL 开空: 空单变大; BUY 平空: 空单变小
+        moved = current - start_size if side == OrderSide.SELL else start_size - current
+        return min(max(moved - total_filled, Decimal("0")), remaining)
+
     async def _place_maker_order(
         self,
         trading_pair: str,
@@ -331,6 +373,9 @@ class MakerOrderExecutor:
         iterations = 0
         current_order_id: Optional[str] = None
         current_order_price = Decimal("0")
+        # 本轮开始时的持仓, 用于订单查不到时核对实际成交
+        start_size = await self._position_size(trading_pair, position_side)
+        position_unknown = False
 
         logger.info(
             f"[Maker] 开始执行: {trading_pair} {side.value} "
@@ -338,7 +383,11 @@ class MakerOrderExecutor:
         )
 
         try:
-            while remaining > 0 and iterations < self.config.max_iterations:
+            while (
+                remaining > 0
+                and iterations < self.config.max_iterations
+                and not position_unknown
+            ):
                 elapsed = time.time() - start_time
 
                 # 检查总超时
@@ -392,13 +441,19 @@ class MakerOrderExecutor:
                             continue
 
                         if status == "NOT_FOUND":
-                            # 订单不存在，假设已完全成交
-                            logger.info(
-                                f"[Maker] {trading_pair} 订单已不存在，假设已成交 {remaining}"
+                            actual = await self._reconcile_vanished_order(
+                                trading_pair, side, position_side, start_size, total_filled, remaining
                             )
-                            total_filled += remaining
-                            total_value += remaining * current_order_price
-                            remaining = Decimal("0")
+                            if actual is None:
+                                logger.warning(
+                                    f"[Maker] {trading_pair} 订单已不存在且无法核对持仓, 本轮停止, 下个周期按真实持仓重算"
+                                )
+                                position_unknown = True
+                            else:
+                                logger.info(f"[Maker] {trading_pair} 订单已不存在, 按持仓核对成交 {actual}")
+                                total_filled += actual
+                                total_value += actual * current_order_price
+                                remaining -= actual
                             current_order_id = None
                             current_order_price = Decimal("0")
                             continue
@@ -423,9 +478,19 @@ class MakerOrderExecutor:
                             status2, filled2 = await self._get_order_status(
                                 trading_pair, current_order_id
                             )
-                            if status2 == "FILLED" or status2 == "NOT_FOUND":
-                                # 订单已成交
-                                actual_filled = filled2 if filled2 > 0 else remaining
+                            actual_filled = Decimal("0")
+                            if status2 == "FILLED":
+                                actual_filled = filled2
+                            elif status2 == "NOT_FOUND":
+                                reconciled = await self._reconcile_vanished_order(
+                                    trading_pair, side, position_side,
+                                    start_size, total_filled, remaining,
+                                )
+                                if reconciled is None:
+                                    position_unknown = True
+                                else:
+                                    actual_filled = reconciled
+                            if actual_filled > 0:
                                 total_filled += actual_filled
                                 total_value += actual_filled * current_order_price
                                 remaining -= actual_filled
@@ -517,13 +582,19 @@ class MakerOrderExecutor:
                         break
 
                     elif status == "NOT_FOUND":
-                        # 订单不存在，假设已成交
-                        logger.info(
-                            f"[Maker] {trading_pair} 订单已不存在，假设已成交 {remaining}"
+                        actual = await self._reconcile_vanished_order(
+                            trading_pair, side, position_side, start_size, total_filled, remaining
                         )
-                        total_filled += remaining
-                        total_value += remaining * current_order_price
-                        remaining = Decimal("0")
+                        if actual is None:
+                            logger.warning(
+                                f"[Maker] {trading_pair} 订单已不存在且无法核对持仓, 本轮停止, 下个周期按真实持仓重算"
+                            )
+                            position_unknown = True
+                        else:
+                            logger.info(f"[Maker] {trading_pair} 订单已不存在, 按持仓核对成交 {actual}")
+                            total_filled += actual
+                            total_value += actual * current_order_price
+                            remaining -= actual
                         current_order_id = None
                         current_order_price = Decimal("0")
                         break
@@ -551,14 +622,21 @@ class MakerOrderExecutor:
                         trading_pair, current_order_id
                     )
 
-                    # 如果订单已不存在，假设已成交
+                    # 订单已不存在: 按持仓核对实际成交
                     if status == "NOT_FOUND":
-                        logger.info(
-                            f"[Maker] {trading_pair} 订单已不存在，假设已成交 {remaining}"
+                        actual = await self._reconcile_vanished_order(
+                            trading_pair, side, position_side, start_size, total_filled, remaining
                         )
-                        total_filled += remaining
-                        total_value += remaining * current_order_price
-                        remaining = Decimal("0")
+                        if actual is None:
+                            logger.warning(
+                                f"[Maker] {trading_pair} 订单已不存在且无法核对持仓, 本轮停止, 下个周期按真实持仓重算"
+                            )
+                            position_unknown = True
+                        else:
+                            logger.info(f"[Maker] {trading_pair} 订单已不存在, 按持仓核对成交 {actual}")
+                            total_filled += actual
+                            total_value += actual * current_order_price
+                            remaining -= actual
                         current_order_id = None
                         current_order_price = Decimal("0")
                         continue
@@ -585,8 +663,19 @@ class MakerOrderExecutor:
                         status2, filled2 = await self._get_order_status(
                             trading_pair, current_order_id
                         )
-                        if status2 == "FILLED" or status2 == "NOT_FOUND":
-                            actual_filled = filled2 if filled2 > 0 else remaining
+                        actual_filled = Decimal("0")
+                        if status2 == "FILLED":
+                            actual_filled = filled2
+                        elif status2 == "NOT_FOUND":
+                            reconciled = await self._reconcile_vanished_order(
+                                trading_pair, side, position_side,
+                                start_size, total_filled, remaining,
+                            )
+                            if reconciled is None:
+                                position_unknown = True
+                            else:
+                                actual_filled = reconciled
+                        if actual_filled > 0:
                             total_filled += actual_filled
                             total_value += actual_filled * current_order_price
                             remaining -= actual_filled
