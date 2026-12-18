@@ -14,7 +14,7 @@ import time
 import uuid
 import random
 from typing import Optional, Tuple, List
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from dataclasses import dataclass
 from enum import Enum
 
@@ -148,7 +148,8 @@ class MakerOrderExecutor:
         """根据交易对精度要求格式化数量"""
         precision = self.QUANTITY_PRECISION.get(trading_pair, 2)
         factor = Decimal(10) ** precision
-        rounded = (quantity * factor).to_integral_value() / factor
+        # 向下取整: 减仓时不能超过实际持仓, 开仓时不超过目标
+        rounded = (quantity * factor).to_integral_value(rounding=ROUND_DOWN) / factor
 
         min_qty = self.MIN_QUANTITY.get(trading_pair, Decimal("0.001"))
         if rounded < min_qty:
