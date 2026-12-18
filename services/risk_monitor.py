@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import logging
-import aiohttp
+import httpx
 from typing import List, Optional
 from decimal import Decimal
 from dataclasses import dataclass
@@ -226,16 +226,16 @@ class RiskMonitor:
             if self.license_key:
                 headers["X-License-Key"] = self.license_key
 
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, params=params, headers=headers, timeout=10) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get("success"):
-                            jlp_stats = data.get("data", {}).get("jlp_stats", {})
-                            price = Decimal(str(jlp_stats.get("virtual_price", "0")))
-                            if price > 0:
-                                self._jlp_price_cache = price
-                                return price
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("success"):
+                    jlp_stats = data.get("data", {}).get("jlp_stats", {})
+                    price = Decimal(str(jlp_stats.get("virtual_price", "0")))
+                    if price > 0:
+                        self._jlp_price_cache = price
+                        return price
         except Exception as e:
             logger.debug(f"获取 JLP 价格失败: {e}")
 

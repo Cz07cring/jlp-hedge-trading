@@ -40,12 +40,19 @@ docs/
 *.md
 !README.md
 
-# Config (exclude real config, keep example)
+# Config / secrets (exclude real config anywhere in the tree, keep examples)
 config/accounts.json
 config/accounts.test.json
+**/accounts.json
+**/accounts.*.json
+!**/accounts.example.json
 .env
 .env.*
+**/.env
 !.env.example
+**/.device_id
+*.pem
+*.key
 
 # Runtime data
 data/
