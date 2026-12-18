@@ -542,6 +542,16 @@ verify_license() {
     
     if echo "$RESPONSE" | grep -q '"valid":true'; then
         echo -e "${GREEN}✓${NC} License verified successfully!"
+    elif echo "$RESPONSE" | grep -q '"error"'; then
+        # 服务端明确拒绝（如 bound_device、License 不存在/过期）：停止安装，不启动容器
+        ERROR_MSG=$(echo "$RESPONSE" | grep -o '"error":"[^"]*"' | head -1)
+        echo -e "${RED}✗${NC} License rejected by server: ${ERROR_MSG}"
+        if echo "$RESPONSE" | grep -q '"bound_device"'; then
+            BOUND=$(echo "$RESPONSE" | grep -o '"bound_device":"[^"]*"' | head -1)
+            echo "  ${BOUND}"
+            echo "  This license is bound to another device. Unbind it in the web panel first, then re-run install."
+        fi
+        exit 1
     else
         echo -e "${YELLOW}⚠${NC} Could not verify license (this may be normal for first-time setup)"
         echo "  The executor will verify the license when it starts"

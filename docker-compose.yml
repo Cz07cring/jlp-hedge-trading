@@ -29,7 +29,8 @@ services:
     # 使用官方镜像
     image: ${DOCKER_IMAGE:-ring07c/jlphedge:1.2.7}
     container_name: jlp-hedge-executor
-    restart: unless-stopped
+    # on-failure:5：启动即被拒绝（如 License 错误、-5050）时最多重试 5 次后停止，不无限重启
+    restart: on-failure:5
     
     # 本地构建（开发用）
     # build:
