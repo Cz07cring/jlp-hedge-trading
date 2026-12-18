@@ -41,6 +41,7 @@ class DeltaNeutralStrategy:
         global_config: GlobalConfig,
         cloud_client: Optional["CloudClient"] = None,
         data_reporter: Optional["DataReporter"] = None,
+        license_manager=None,
     ):
         """
         初始化策略
@@ -58,6 +59,7 @@ class DeltaNeutralStrategy:
         # 云端组件
         self.cloud_client = cloud_client
         self.data_reporter = data_reporter
+        self.license_manager = license_manager
 
         # 初始化 AsterDex 客户端 (支持 EVM 和 Solana 两种模式)
         asterdex_cfg = account_config.asterdex
@@ -221,6 +223,9 @@ class DeltaNeutralStrategy:
                 status.target_positions,
             )
 
+            # License 运行中失效: 只允许减仓, 不再开新仓
+            significant_deltas = self._apply_license_gate(significant_deltas)
+
             # 3. 执行调仓
             if significant_deltas:
                 logger.info(f"需要调仓 {len(significant_deltas)} 个品种")
@@ -352,6 +357,31 @@ class DeltaNeutralStrategy:
 
             # 等待下一次
             await asyncio.sleep(interval)
+
+    def _apply_license_gate(self, deltas: dict) -> dict:
+        """
+        License 失效 (服务端明确拒绝) 时停止开新仓 (加空), 只保留减仓;
+        现有仓位不主动平掉, 避免裸露敞口。本地模式 (无 license_manager) 不受限。
+        """
+        lm = getattr(self, "license_manager", None)
+        if lm is None or lm.is_valid:
+            return deltas
+
+        blocked = [s for s, d in deltas.items() if d.delta > 0]
+        if blocked:
+            message = (
+                f"License 已失效, 停止开新仓: 跳过 {', '.join(blocked)} 加仓; 现有仓位保留。"
+                f"请在 SaaS 平台续费或更换 License 后重启"
+            )
+            logger.warning(f"[{self.account_name}] {message}")
+            if self.data_reporter:
+                self.data_reporter.add_alert(
+                    alert_type="license_invalid",
+                    level="warning",
+                    title=f"License 失效 - {self.account_name}",
+                    message=message,
+                )
+        return {s: d for s, d in deltas.items() if d.delta <= 0}
 
     async def cancel_own_orders(self) -> int:
         """撤销本执行器在该账户上的挂单"""
