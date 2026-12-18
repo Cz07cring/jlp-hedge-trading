@@ -22,6 +22,13 @@ from clients.asterdex_client import AsterDexClient, Position
 logger = logging.getLogger(__name__)
 
 
+def _is_short(pos: Position) -> bool:
+    """双向持仓看 positionSide; 单向持仓 (BOTH) 看数量正负"""
+    if pos.position_side == "SHORT":
+        return True
+    return pos.position_side == "BOTH" and pos.quantity < 0
+
+
 @dataclass
 class TargetHedgePosition:
     """目标对冲仓位"""
@@ -216,13 +223,19 @@ class PositionManager:
         """
         positions = await self.client.get_positions()
 
-        # 只保留我们关心的交易对
+        # 只保留我们关心的交易对的空单 (双向持仓下同一交易对可能同时有多单和空单)
         result = {}
         for pos in positions:
             # 从交易对名称提取 symbol (SOLUSDT -> SOL)
             for symbol, trading_pair in self.SYMBOL_MAPPING.items():
                 if pos.symbol == trading_pair:
-                    result[symbol] = pos
+                    if _is_short(pos):
+                        result[symbol] = pos
+                    else:
+                        logger.warning(
+                            f"{trading_pair} 存在多头仓位 {pos.quantity} ({pos.position_side}), "
+                            f"不计入对冲, 执行器不会处理, 请人工确认"
+                        )
                     break
 
         logger.info(f"当前持仓: {list(result.keys())}")
@@ -248,9 +261,9 @@ class PositionManager:
         for symbol, target in target_positions.items():
             current_pos = current_positions.get(symbol)
 
-            # 当前空头仓位 (取绝对值，因为空头是负数)
+            # 当前空头仓位 (取绝对值，因为空头是负数); 多头不算对冲
             current_amount = Decimal("0")
-            if current_pos:
+            if current_pos and _is_short(current_pos):
                 current_amount = abs(current_pos.quantity)
 
             # 计算差异
@@ -271,6 +284,13 @@ class PositionManager:
                 f"{symbol}: 目标={target.amount:.6f}, "
                 f"当前={current_amount:.6f}, 差异={delta:.6f}"
             )
+
+        for symbol, pos in current_positions.items():
+            if symbol not in target_positions and _is_short(pos):
+                logger.warning(
+                    f"{symbol} 有空单 {pos.quantity} 但对冲 API 未返回该币种目标, "
+                    f"本轮不处理, 请人工确认"
+                )
 
         return deltas
 
@@ -296,11 +316,15 @@ class PositionManager:
             if not target:
                 continue
 
+            # 目标为 0 但仍有空单: 全部平掉 (不受偏差阈值和最小调仓量限制)
+            if target.amount <= 0:
+                if delta.current > 0:
+                    significant[symbol] = delta
+                    logger.info(f"{symbol}: 目标为 0, 平掉剩余空单 {delta.current}")
+                continue
+
             # 计算偏差比例
-            if target.amount > 0:
-                deviation_pct = abs(delta.delta) / target.amount
-            else:
-                deviation_pct = 0
+            deviation_pct = abs(delta.delta) / target.amount
 
             # 检查是否超过阈值
             if deviation_pct < self.rebalance_threshold:
