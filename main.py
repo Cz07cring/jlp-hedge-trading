@@ -35,12 +35,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# 启动失败后退出前的等待秒数 (限制 Docker 重启频率)
+STARTUP_FAILURE_DELAY = 60
+
 
 class HedgeBot:
     """对冲机器人 (SaaS 版本)"""
 
+    # 退出时撤单的时间上限 (秒), 须小于 docker-compose 的 stop_grace_period
+    SHUTDOWN_CANCEL_TIMEOUT = 20
+
     def __init__(self):
         self.strategies: list[DeltaNeutralStrategy] = []
+        self._tasks: list[asyncio.Task] = []
         self.is_running = False
         
         # 云端组件
@@ -218,12 +225,9 @@ class HedgeBot:
 
         logger.info("机器人开始运行...")
 
-        # 创建任务列表
-        tasks = []
-        
-        # 策略运行任务
-        for strategy in self.strategies:
-            tasks.append(asyncio.create_task(strategy.run_loop()))
+        # 策略运行任务 (stop() 会取消它们, 打断 sleep 和进行中的挂单循环)
+        tasks = [asyncio.create_task(strategy.run_loop()) for strategy in self.strategies]
+        self._tasks = tasks
         
         # 云端后台任务
         if self.cloud_enabled:
@@ -241,8 +245,27 @@ class HedgeBot:
         except asyncio.CancelledError:
             logger.info("任务被取消")
         finally:
+            # 撤销本执行器的挂单, 避免退出后留下孤儿 GTX 单
+            await self._cancel_own_orders()
             # 停止云端任务
             await self._stop_cloud_tasks()
+
+    async def _cancel_own_orders(self):
+        """退出前撤单; 有时间上限, 须小于 compose 的 stop_grace_period"""
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(s.cancel_own_orders() for s in self.strategies),
+                    return_exceptions=True,
+                ),
+                timeout=self.SHUTDOWN_CANCEL_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.error("退出撤单超时, 请到 AsterDex 检查是否有残留挂单")
+            return
+        for strategy, result in zip(self.strategies, results):
+            if isinstance(result, BaseException):
+                logger.error(f"退出撤单失败, 请到 AsterDex 检查残留挂单: {result}")
 
     async def _stop_cloud_tasks(self):
         """停止云端后台任务"""
@@ -264,6 +287,8 @@ class HedgeBot:
 
         for strategy in self.strategies:
             strategy.stop()
+        for task in self._tasks:
+            task.cancel()
 
     async def run_once(self):
         """执行一次调仓 (用于测试)"""
@@ -414,7 +439,11 @@ async def main():
     bot = HedgeBot()
 
     if not await bot.initialize():
-        # 非 0 退出码: 配合 compose 的 restart: on-failure:5, 有限次重试后停住
+        # 常驻模式下先等一会再退出: compose 用 restart: unless-stopped (重启主机后能自动恢复),
+        # 这样 License 被拒 / 主钱包未入金时约每分钟重试一次, 不会疯狂重启; 问题解决后自动恢复
+        if not (args.status or args.once):
+            logger.error(f"启动失败, {STARTUP_FAILURE_DELAY} 秒后退出, 由 Docker 重启重试")
+            await asyncio.sleep(STARTUP_FAILURE_DELAY)
         return 1
 
     if args.status:

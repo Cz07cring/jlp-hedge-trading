@@ -31,6 +31,47 @@ from services.maker_order_config import MakerOrderConfig
 
 logger = logging.getLogger(__name__)
 
+# 本执行器挂单的 clientOrderId 前缀, 用于启动/退出时只撤自己的单
+MAKER_CLIENT_ORDER_PREFIX = "maker_"
+
+
+async def cancel_own_open_orders(client, trading_pairs) -> int:
+    """
+    撤销本执行器遗留的挂单 (clientOrderId 以 maker_ 开头), 别人的单只告警不动。
+    单个交易对查询/撤单失败只记日志, 不影响其它交易对。
+
+    Returns:
+        int: 成功撤销的数量
+    """
+    cancelled = 0
+    for pair in trading_pairs:
+        try:
+            orders = await client.get_open_orders(pair)
+        except Exception as e:
+            logger.warning(f"[Maker] {pair} 查询挂单失败, 跳过清理: {e}")
+            continue
+
+        foreign = 0
+        for order in orders or []:
+            cid = str(order.get("clientOrderId") or "")
+            if not cid.startswith(MAKER_CLIENT_ORDER_PREFIX):
+                foreign += 1
+                continue
+            order_id = str(order.get("orderId"))
+            try:
+                if await client.cancel_order(pair, order_id=order_id):
+                    cancelled += 1
+                    logger.info(f"[Maker] 撤销遗留挂单 {pair} #{order_id} ({cid})")
+            except Exception as e:
+                logger.warning(f"[Maker] 撤销遗留挂单 {pair} #{order_id} 失败: {e}")
+
+        if foreign:
+            logger.warning(
+                f"[Maker] {pair} 有 {foreign} 笔非本执行器的挂单, 未处理。"
+                f"同一账户只能由一个执行器交易, 请确认没有其它程序或旧容器在运行"
+            )
+    return cancelled
+
 
 class MakerExecutionStatus(Enum):
     """Maker 订单执行状态"""
@@ -329,7 +370,7 @@ class MakerOrderExecutor:
         """
         下 Maker 订单 (GTX/Post-Only)
         """
-        client_order_id = f"maker_{uuid.uuid4().hex[:16]}"
+        client_order_id = f"{MAKER_CLIENT_ORDER_PREFIX}{uuid.uuid4().hex[:16]}"
 
         result = await self.client.place_order(
             symbol=trading_pair,
