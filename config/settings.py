@@ -236,6 +236,12 @@ def load_config(config_file: Path = None) -> AppConfig:
     ]
 
     global_config = GlobalConfig(**data.get("global", {}))
+
+    # 对冲 API 地址: 非空环境变量覆盖配置文件 (compose 默认传空串, 不覆盖)
+    hedge_api_url = (os.environ.get("HEDGE_API_URL") or "").strip()
+    if hedge_api_url:
+        global_config.hedge_api_url = hedge_api_url
+    global_config.hedge_api_url = global_config.hedge_api_url.rstrip("/")
     
     # 加载云端配置（支持环境变量覆盖，Docker 友好）
     cloud_data = data.get("cloud", {})

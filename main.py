@@ -6,6 +6,7 @@ JLP Delta-Neutral 对冲机器人 (SaaS 版本)
 
 from __future__ import annotations
 
+import os
 import sys
 import asyncio
 import logging
@@ -27,9 +28,15 @@ from cloud.data_reporter import DataReporter
 from cloud.config_sync import ConfigSync
 from app_version import get_version_info
 
+def resolve_log_level(value: Optional[str]) -> int:
+    """LOG_LEVEL 环境变量 -> logging 级别; 无效值回退 INFO"""
+    level = getattr(logging, (value or "INFO").strip().upper(), None)
+    return level if isinstance(level, int) else logging.INFO
+
+
 # 配置日志
 logging.basicConfig(
-    level=logging.INFO,
+    level=resolve_log_level(os.environ.get("LOG_LEVEL")),
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )

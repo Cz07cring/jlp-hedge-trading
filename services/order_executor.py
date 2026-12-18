@@ -13,7 +13,7 @@
 
 import logging
 from typing import List, Dict, Optional
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from dataclasses import dataclass
 from enum import Enum
 
@@ -123,7 +123,7 @@ class OrderExecutor:
         precision = self.QUANTITY_PRECISION.get(trading_pair, 2)
         # 向下取整，避免超过可用余额
         factor = Decimal(10) ** precision
-        rounded = (quantity * factor).to_integral_value() / factor
+        rounded = (quantity * factor).to_integral_value(rounding=ROUND_DOWN) / factor
 
         # 如果小于最小下单量，返回 0 (跳过该订单)
         min_qty = self.MIN_QUANTITY.get(trading_pair, Decimal("0.001"))
