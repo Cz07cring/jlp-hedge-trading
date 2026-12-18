@@ -20,6 +20,7 @@ from clients.asterdex_client import AsterDexClient
 from services.position_manager import PositionManager
 from services.order_executor import OrderExecutor, ExecutionStatus
 from services.maker_order_config import MakerOrderConfig
+from services.maker_order_executor import cancel_own_open_orders
 from services.risk_monitor import RiskMonitor, AlertLevel
 from config.settings import AccountConfig, GlobalConfig
 
@@ -145,6 +146,9 @@ class DeltaNeutralStrategy:
                 logger.info(f"设置 {symbol} 杠杆为 {leverage}x")
             except Exception as e:
                 logger.warning(f"设置 {symbol} 杠杆失败: {e}")
+
+        # 撤销上次运行遗留的挂单 (崩溃/强杀后可能残留 GTX 单)
+        await self.cancel_own_orders()
 
         # 获取初始 JLP 余额
         jlp_amount = await self.position_manager.get_jlp_balance()
@@ -348,6 +352,13 @@ class DeltaNeutralStrategy:
 
             # 等待下一次
             await asyncio.sleep(interval)
+
+    async def cancel_own_orders(self) -> int:
+        """撤销本执行器在该账户上的挂单"""
+        n = await cancel_own_open_orders(self.client, ["SOLUSDT", "ETHUSDT", "BTCUSDT"])
+        if n:
+            logger.info(f"[{self.account_name}] 已撤销 {n} 笔本执行器挂单")
+        return n
 
     def stop(self):
         """停止策略"""

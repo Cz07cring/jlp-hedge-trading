@@ -331,7 +331,10 @@ services:
   jlp-hedge:
     image: \${DOCKER_IMAGE:-$PRE_DOCKER_IMAGE}
     container_name: jlp-hedge-executor
-    restart: always
+    # unless-stopped: 主机重启后自动恢复; 启动失败时程序先等 60 秒再退出, 限制重启频率
+    # stop_grace_period: 退出时留 30 秒撤本执行器的挂单
+    restart: unless-stopped
+    stop_grace_period: 30s
     env_file:
       - .env
     volumes:

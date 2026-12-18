@@ -136,5 +136,22 @@ class InstallScriptEvmTests(unittest.TestCase):
             self.assertNotIn(bad, result.stdout + result.stderr)
 
 
+class InstallComposeTests(unittest.TestCase):
+    def test_generated_compose_survives_reboot_and_allows_graceful_stop(self):
+        # unless-stopped: 主机重启后自动恢复 (on-failure 在 daemon 重启后不会拉起);
+        # 启动失败的重试频率由 main.py 退出前等待限制; 退出时要留时间撤挂单
+        with tempfile.TemporaryDirectory() as tmp:
+            body = f'INSTALL_DIR="{tmp}/jlp-hedge"; mkdir -p "$INSTALL_DIR"; download_files'
+            result = run_bash(body, {}, tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            compose = (Path(tmp) / "jlp-hedge" / "docker-compose.yml").read_text()
+            executor = compose.split("watchtower")[0]
+            self.assertIn("restart: unless-stopped", executor)
+            self.assertNotIn("on-failure", executor)
+            self.assertNotIn("restart: always", executor)
+            self.assertIn("stop_grace_period: 30s", executor)
+
+
 if __name__ == "__main__":
     unittest.main()

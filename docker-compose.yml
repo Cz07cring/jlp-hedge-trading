@@ -29,8 +29,11 @@ services:
     # 使用官方镜像
     image: ${DOCKER_IMAGE:-ring07c/jlphedge:1.2.7}
     container_name: jlp-hedge-executor
-    # on-failure:5：启动即被拒绝（如 License 错误、-5050）时最多重试 5 次后停止，不无限重启
-    restart: on-failure:5
+    # unless-stopped：主机重启后自动恢复（on-failure 在 Docker 重启后不会拉起容器）
+    # 启动失败（License 被拒、主钱包未入金 -5050）时程序先等 60 秒再退出，约每分钟重试一次
+    restart: unless-stopped
+    # 退出时先撤本执行器的挂单 (main.py 内上限 20 秒), 给足时间再 SIGKILL
+    stop_grace_period: 30s
     
     # 本地构建（开发用）
     # build:

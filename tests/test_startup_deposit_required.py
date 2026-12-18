@@ -56,16 +56,41 @@ class DepositRequiredStartupTest(unittest.TestCase):
             with self.assertRaises(AsterDexError):
                 asyncio.run(bot.initialize())
 
-    def test_main_exits_nonzero_when_initialize_fails(self):
+    def test_main_waits_then_exits_nonzero_when_initialize_fails(self):
         async def failing_initialize(self):
             return False
 
+        slept = []
+
+        async def fake_sleep(seconds):
+            slept.append(seconds)
+
         with patch.object(main_module.HedgeBot, "initialize", failing_initialize), patch.object(
             sys, "argv", ["main.py"]
-        ):
+        ), patch.object(main_module.asyncio, "sleep", fake_sleep):
             code = asyncio.run(main_module.main())
 
         self.assertEqual(code, 1)
+        # 常驻模式失败要先等待, 限制 Docker 重启频率
+        self.assertEqual(slept, [main_module.STARTUP_FAILURE_DELAY])
+        self.assertGreaterEqual(main_module.STARTUP_FAILURE_DELAY, 30)
+
+    def test_once_mode_exits_without_waiting(self):
+        async def failing_initialize(self):
+            return False
+
+        slept = []
+
+        async def fake_sleep(seconds):
+            slept.append(seconds)
+
+        with patch.object(main_module.HedgeBot, "initialize", failing_initialize), patch.object(
+            sys, "argv", ["main.py", "--once"]
+        ), patch.object(main_module.asyncio, "sleep", fake_sleep):
+            code = asyncio.run(main_module.main())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(slept, [])
 
 
 if __name__ == "__main__":
