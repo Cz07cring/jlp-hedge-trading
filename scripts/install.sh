@@ -4,11 +4,13 @@
 #   基本安装: curl -fsSL https://jlp.finance/install.sh | sudo -E bash
 #   预配置安装: sudo LICENSE_KEY="xxx" ASTERDEX_USER_ADDRESS="0x..." ASTERDEX_SIGNER_ADDRESS="0x..." bash -c "$(curl -fsSL https://jlp.finance/install.sh)"
 #
-# AsterDex V3 (EVM) 账户：
-#   ASTERDEX_USER_ADDRESS   EVM 主钱包地址（需先在 AsterDex 入金）
-#   ASTERDEX_SIGNER_ADDRESS API 钱包地址
+# AsterDex V3 账户：
+#   ASTERDEX_USER_ADDRESS   主钱包地址，EVM（0x...）或 Solana（需先在 AsterDex 入金）
+#   ASTERDEX_SIGNER_ADDRESS API 钱包地址（0x...，Solana 主钱包也一样）
 #   API 钱包私钥不通过环境变量传入（避免进入 shell 历史）：
 #   安装时在服务器终端隐藏输入，或留空后自行编辑 data/accounts.json。
+#
+# 自建平台或测试环境可用 CLOUD_API_URL、HEDGE_API_URL 覆盖平台地址，正常安装不用设置。
 
 set -Eeuo pipefail
 
@@ -32,6 +34,8 @@ PRE_AUTO_UPDATE="${AUTO_UPDATE:-false}"
 PRIVATE_KEY_PLACEHOLDER="YOUR_API_WALLET_PRIVATE_KEY"
 PRIVATE_KEY_PROVIDED=false
 PRE_AUTO_UPDATE_INTERVAL="${AUTO_UPDATE_INTERVAL:-300}"
+PRE_CLOUD_API_URL="${CLOUD_API_URL:-https://jlp.finance}"
+PRE_HEDGE_API_URL="${HEDGE_API_URL:-https://api.jlp.finance}"
 
 # 拆单配置（可通过命令行传入）
 PRE_SPLIT_ORDER_ENABLED="${SPLIT_ORDER_ENABLED:-true}"
@@ -46,7 +50,10 @@ PRE_MIN_ORDER_SIZE_BTC="${MIN_ORDER_SIZE_BTC:-0.01}"
 
 # 标记是否需要重新登录
 NEED_RELOGIN=false
+# 启动失败时执行器先等 60 秒再退出，所以要观察超过 60 秒
+START_TIMEOUT="${START_TIMEOUT:-90}"
 COMPOSE_CMD=()
+APT_WAIT_CONFIG=""
 
 error_exit() {
     echo -e "${RED}Error: $*${NC}" >&2
@@ -106,6 +113,21 @@ validate_evm_address() {
     fi
 }
 
+validate_url() {
+    if [[ ! "$1" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+        error_exit "$2 must look like https://host or http://host:port"
+    fi
+}
+
+# 主钱包可以是 EVM 或 Solana 地址；不回显填错的内容（可能误填了私钥）
+validate_main_wallet() {
+    local value="$1"
+    local name="$2"
+    if [[ ! "$value" =~ ^0x[0-9a-fA-F]{40}$ && ! "$value" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]]; then
+        error_exit "$name must be a wallet address: EVM (0x followed by 40 hex characters) or Solana"
+    fi
+}
+
 validate_private_key() {
     # 不回显私钥内容
     if [[ ! "$1" =~ ^(0x)?[0-9a-fA-F]{64}$ ]]; then
@@ -155,6 +177,8 @@ validate_config_values() {
     PRE_SPLIT_ORDER_ENABLED="$(normalize_bool "$PRE_SPLIT_ORDER_ENABLED" "SPLIT_ORDER_ENABLED")"
 
     validate_integer "$PRE_AUTO_UPDATE_INTERVAL" "AUTO_UPDATE_INTERVAL"
+    validate_url "$PRE_CLOUD_API_URL" "CLOUD_API_URL"
+    validate_url "$PRE_HEDGE_API_URL" "HEDGE_API_URL"
     validate_number "$PRE_SPLIT_ORDER_THRESHOLD" "SPLIT_ORDER_THRESHOLD"
     validate_number "$PRE_SPLIT_ORDER_MIN_VALUE" "SPLIT_ORDER_MIN_VALUE"
     validate_number "$PRE_SPLIT_ORDER_MAX_VALUE" "SPLIT_ORDER_MAX_VALUE"
@@ -163,7 +187,7 @@ validate_config_values() {
     validate_number "$PRE_MIN_ORDER_SIZE_BTC" "MIN_ORDER_SIZE_BTC"
 
     validate_json_string "$LICENSE_KEY" "LICENSE_KEY"
-    validate_evm_address "$USER_ADDRESS" "ASTERDEX_USER_ADDRESS"
+    validate_main_wallet "$USER_ADDRESS" "ASTERDEX_USER_ADDRESS"
     validate_evm_address "$SIGNER_ADDRESS" "ASTERDEX_SIGNER_ADDRESS"
     if [ "$PRIVATE_KEY_PROVIDED" = true ]; then
         validate_private_key "$PRIVATE_KEY"
@@ -219,6 +243,31 @@ ensure_root() {
     fi
 }
 
+# 新开的 Ubuntu 会在后台自动更新并占用 apt 锁几分钟，先等它结束。
+# APT_CONFIG 对 get.docker.com 里的 apt-get 同样生效。
+prepare_apt() {
+    command -v apt-get &> /dev/null || return 0
+    [ -z "$APT_WAIT_CONFIG" ] || return 0
+    APT_WAIT_CONFIG="$(mktemp)"
+    trap 'rm -f "$APT_WAIT_CONFIG"' EXIT
+    echo 'DPkg::Lock::Timeout "600";' > "$APT_WAIT_CONFIG"
+    export APT_CONFIG="$APT_WAIT_CONFIG" DEBIAN_FRONTEND=noninteractive
+
+    local output attempt
+    for attempt in {1..60}; do
+        if output="$(LC_ALL=C apt-get update -qq 2>&1)"; then
+            return 0
+        fi
+        if [[ "$output" != *"Could not get lock"* ]]; then
+            warn "$output"
+            return 0
+        fi
+        [ "$attempt" -ne 1 ] || warn "Another package update is running on this server; waiting for it to finish..."
+        sleep 10
+    done
+    error_exit "Another package update is still running. Wait for it to finish, then run the installer again."
+}
+
 # 检查并安装 Docker
 install_docker() {
     if command -v docker &> /dev/null; then
@@ -228,6 +277,7 @@ install_docker() {
         
         if [[ "$OS" == "linux" ]]; then
             command -v curl &> /dev/null || error_exit "curl is required to install Docker"
+            prepare_apt
             curl -fsSL https://get.docker.com | sh
             echo -e "${GREEN}✓${NC} Docker installed successfully"
         elif [[ "$OS" == "mac" ]]; then
@@ -257,9 +307,10 @@ install_docker_compose() {
     fi
 
     if command -v apt-get &> /dev/null; then
-        echo -e "${YELLOW}Docker Compose not found. Installing docker-compose-plugin...${NC}"
-        apt-get update
-        apt-get install -y docker-compose-plugin
+        echo -e "${YELLOW}Docker Compose not found. Installing...${NC}"
+        prepare_apt
+        # Docker 官方源的包名是 docker-compose-plugin；Ubuntu 自带源（docker.io）是 docker-compose-v2
+        apt-get install -y docker-compose-plugin || apt-get install -y docker-compose-v2
         return 0
     fi
 
@@ -363,6 +414,16 @@ EOF
     echo -e "${GREEN}✓${NC} Downloaded docker-compose.yml"
 }
 
+# 重复安装时，如果 API 钱包地址没变，取出服务器上已保存的私钥；没有则输出空
+saved_private_key() {
+    local file="$INSTALL_DIR/data/accounts.json"
+    [ -r "$file" ] || return 0
+    awk -v signer="$SIGNER_ADDRESS" '
+        /"signer_address"/ { same = index(tolower($0), "\"" tolower(signer) "\"") > 0 }
+        same && /"private_key"/ { split($0, part, "\""); print part[4]; exit }
+    ' "$file"
+}
+
 # 交互式配置（支持预填充）
 configure_env() {
     echo ""
@@ -388,17 +449,18 @@ configure_env() {
 
     echo ""
 
-    # AsterDex V3 (EVM)
-    echo -e "${YELLOW}Step 2/2: AsterDex V3 (EVM) Account${NC}"
+    # AsterDex V3
+    echo -e "${YELLOW}Step 2/2: AsterDex V3 Account${NC}"
     echo "Main wallet must have deposited on AsterDex first (otherwise V3 returns -5050)."
     echo "Create an API wallet at: https://www.asterdex.com/en/api-management"
     echo ""
 
     if [ -n "$PRE_USER_ADDRESS" ]; then
         USER_ADDRESS="$PRE_USER_ADDRESS"
+        validate_main_wallet "$USER_ADDRESS" "ASTERDEX_USER_ADDRESS"
         echo -e "${GREEN}✓${NC} Main wallet: $USER_ADDRESS (pre-configured)"
     else
-        read_tty USER_ADDRESS "Enter your EVM main wallet address (0x...): "
+        read_tty USER_ADDRESS "Enter your main wallet address (EVM 0x... or Solana): "
     fi
 
     if [ -n "$PRE_SIGNER_ADDRESS" ]; then
@@ -411,10 +473,25 @@ configure_env() {
     if [ -z "$USER_ADDRESS" ] || [ -z "$SIGNER_ADDRESS" ]; then
         error_exit "Main wallet address and API wallet address are required"
     fi
+    # 先查地址，避免输完私钥才发现地址填错
+    validate_main_wallet "$USER_ADDRESS" "ASTERDEX_USER_ADDRESS"
+    validate_evm_address "$SIGNER_ADDRESS" "ASTERDEX_SIGNER_ADDRESS"
+
+    local saved_key
+    saved_key="$(saved_private_key)"
+    [[ "$saved_key" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || saved_key=""
 
     echo "API wallet private key stays on this server only (data/accounts.json, mode 600)."
-    echo "Leave empty to fill it into data/accounts.json yourself later."
+    if [ -n "$saved_key" ]; then
+        echo "This server already has the private key of this API wallet. Leave empty to keep it."
+    else
+        echo "Leave empty to fill it into data/accounts.json yourself later."
+    fi
     read_tty PRIVATE_KEY "Enter API wallet private key (hidden, optional): " true
+    if [ -z "$PRIVATE_KEY" ] && [ -n "$saved_key" ]; then
+        PRIVATE_KEY="$saved_key"
+        echo -e "${GREEN}✓${NC} Keeping the saved private key"
+    fi
     if [ -n "$PRIVATE_KEY" ]; then
         PRIVATE_KEY_PROVIDED=true
     else
@@ -434,7 +511,7 @@ configure_env() {
 
 # License (Required)
 LICENSE_KEY=$LICENSE_KEY
-CLOUD_API_URL=https://jlp.finance
+CLOUD_API_URL=$PRE_CLOUD_API_URL
 DOCKER_IMAGE=$PRE_DOCKER_IMAGE
 AUTO_UPDATE=$PRE_AUTO_UPDATE
 AUTO_UPDATE_INTERVAL=$PRE_AUTO_UPDATE_INTERVAL
@@ -490,7 +567,7 @@ EOF
     }
   ],
   "global": {
-    "hedge_api_url": "https://api.jlp.finance",
+    "hedge_api_url": "$PRE_HEDGE_API_URL",
     "rebalance_interval": 600,
     "rebalance_threshold": 0.02,
     "max_funding_rate": 0.001,
@@ -499,7 +576,7 @@ EOF
   },
   "cloud": {
     "enabled": true,
-    "api_url": "https://jlp.finance",
+    "api_url": "$PRE_CLOUD_API_URL",
     "license_key": "$LICENSE_KEY",
     "report_interval": 300,
     "sync_interval": 300
@@ -539,7 +616,7 @@ verify_license() {
     
     generate_device_id
     
-    RESPONSE=$(curl -s -X POST "https://jlp.finance/api/hedge/verify" \
+    RESPONSE=$(curl -s -X POST "$PRE_CLOUD_API_URL/api/hedge/verify" \
         -H "Content-Type: application/json" \
         -d "{\"license_key\": \"$LICENSE_KEY\", \"device_id\": \"$DEVICE_ID\"}" 2>/dev/null || echo '{"valid":false}')
     
@@ -577,6 +654,25 @@ fix_permissions() {
     fi
 }
 
+# 0 = 已运行，1 = 启动失败，2 = 超时仍无法判断
+wait_until_running() {
+    local since="$1" logs deadline=$((SECONDS + START_TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        logs="$(docker logs --since "$since" jlp-hedge-executor 2>&1 || true)"
+        # 日志文案来自执行器 main.py
+        case "$logs" in
+            *机器人开始运行*) return 0 ;;
+            *启动失败*) return 1 ;;
+        esac
+        # 崩溃后 Docker 会重启容器，重启计数随之增加
+        if [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' jlp-hedge-executor 2> /dev/null)" != "true 0" ]; then
+            return 1
+        fi
+        sleep 2
+    done
+    return 2
+}
+
 # 启动服务
 start_service() {
     echo ""
@@ -591,15 +687,34 @@ start_service() {
         EXECUTOR_STARTED=false
         warn "API wallet private key not set; executor NOT started."
         echo "  1. Edit $INSTALL_DIR/data/accounts.json and replace $PRIVATE_KEY_PLACEHOLDER"
-        echo "  2. Start: cd $INSTALL_DIR && ${COMPOSE_CMD[*]} up -d"
+        echo "  2. Start: cd $INSTALL_DIR && ${COMPOSE_CMD[*]} up -d --force-recreate"
+        if [ "$(docker inspect -f '{{.State.Running}}' jlp-hedge-executor 2> /dev/null)" = "true" ]; then
+            warn "The previous executor is still running with its old configuration until you do this."
+        fi
         return
     fi
 
-    # 启动服务
+    # 先删旧容器再启动：只改 accounts.json 时 Compose 看不出变化，会继续用旧配置；
+    # 上次安装中断留下的半成品容器、以前启用过的 Watchtower 也在这里清掉
+    local since result=0
+    "${COMPOSE_CMD[@]}" down --remove-orphans
+    since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     "${COMPOSE_CMD[@]}" up -d
     EXECUTOR_STARTED=true
 
-    echo -e "${GREEN}✓${NC} JLP Hedge Executor started!"
+    echo "Waiting for the executor to connect to the platform and AsterDex (up to ${START_TIMEOUT}s)..."
+    wait_until_running "$since" || result=$?
+    if [ "$result" -eq 1 ]; then
+        echo -e "${RED}The executor did not start. Last log lines:${NC}" >&2
+        docker logs --since "$since" --tail 15 jlp-hedge-executor >&2 || true
+        echo "" >&2
+        echo "It retries about once a minute. Fix the cause shown above, then run the installer again." >&2
+        error_exit "JLP Hedge Executor is not running"
+    elif [ "$result" -eq 2 ]; then
+        warn "The container is running, but startup could not be confirmed yet. Check: docker logs -f jlp-hedge-executor"
+    else
+        echo -e "${GREEN}✓${NC} JLP Hedge Executor is running"
+    fi
 }
 
 # 显示完成信息

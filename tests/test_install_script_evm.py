@@ -89,11 +89,28 @@ class InstallScriptEvmTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("TEST-LICENSE-0000", result.stdout + result.stderr)
 
-    def test_rejects_non_evm_user_address(self):
+    def test_accepts_solana_main_wallet(self):
+        solana = "So11111111111111111111111111111111111111112"
         with tempfile.TemporaryDirectory() as tmp:
-            result = run_configure(tmp, ASTERDEX_USER_ADDRESS="SoLanaBase58Address1111111111111111111111")
+            result = run_configure(tmp, ASTERDEX_USER_ADDRESS=solana)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = load_config(Path(tmp) / "jlp-hedge" / "data" / "accounts.json")
+            self.assertEqual(config.accounts[0].asterdex.user_address, solana)
+            self.assertEqual(config.accounts[0].asterdex.chain, "evm")
+
+    def test_rejects_bad_main_wallet_without_echo(self):
+        for bad in ("0x1234", "not-an-address", "5" * 88):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
+                result = run_configure(tmp, ASTERDEX_USER_ADDRESS=bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ASTERDEX_USER_ADDRESS", result.stderr)
+                self.assertNotIn(bad, result.stdout + result.stderr)
+
+    def test_rejects_solana_address_as_api_wallet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_configure(tmp, ASTERDEX_SIGNER_ADDRESS="So11111111111111111111111111111111111111112")
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("ASTERDEX_USER_ADDRESS", result.stderr)
+            self.assertIn("ASTERDEX_SIGNER_ADDRESS", result.stderr)
 
     def test_rejects_missing_signer_address(self):
         with tempfile.TemporaryDirectory() as tmp:
