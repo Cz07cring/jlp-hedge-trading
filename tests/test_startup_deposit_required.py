@@ -47,14 +47,16 @@ class DepositRequiredStartupTest(unittest.TestCase):
         self.assertTrue(any("入金" in line for line in logs.output), logs.output)
         self.assertEqual(bot.strategies, [])
 
-    def test_other_errors_still_propagate(self):
-        err = AsterDexError("boom", code=-1000)
+    def test_other_exchange_errors_are_reported_without_a_crash(self):
+        err = AsterDexError("No agent found", code=-1000)
         with patch.object(main_module, "get_config", _fake_config), patch.object(
             main_module, "DeltaNeutralStrategy", _strategy_raising(err)
         ):
             bot = main_module.HedgeBot()
-            with self.assertRaises(AsterDexError):
-                asyncio.run(bot.initialize())
+            with self.assertLogs(main_module.logger, level="ERROR") as logs:
+                self.assertFalse(asyncio.run(bot.initialize()))
+        self.assertTrue(any("No agent found" in line for line in logs.output), logs.output)
+        self.assertFalse(any("入金" in line for line in logs.output), logs.output)
 
     def test_main_waits_then_exits_nonzero_when_initialize_fails(self):
         async def failing_initialize(self):

@@ -54,7 +54,7 @@ class AsterDexSigner:
         初始化签名器
 
         EVM 模式 (v3, EIP-712):
-            user_address: 主钱包地址 (EOA, 0x 开头)
+            user_address: 主钱包地址 (0x 开头的 EVM 地址, 或 Solana 地址)
             signer_address: API 钱包地址
             private_key: API 钱包私钥
 
@@ -86,12 +86,17 @@ class AsterDexSigner:
         from eth_account import Account
         from web3 import Web3
 
-        self.user = Web3.to_checksum_address(user_address)
+        # Solana 主钱包地址区分大小写, 原样使用; 只有 EVM 地址转 checksum 格式
+        self.user = Web3.to_checksum_address(user_address) if user_address.startswith("0x") else user_address
         self.signer = Web3.to_checksum_address(signer_address)
         self.private_key = private_key
 
         # 验证私钥与 signer 地址匹配
-        account = Account.from_key(private_key)
+        try:
+            account = Account.from_key(private_key)
+        except Exception:
+            # 原始异常可能带私钥内容, 不输出
+            raise ValueError("private_key 不是有效的 EVM 私钥 (64 位十六进制, 可带 0x)") from None
         if account.address.lower() != signer_address.lower():
             raise ValueError(
                 f"私钥与 signer 地址不匹配: {account.address} != {signer_address}"

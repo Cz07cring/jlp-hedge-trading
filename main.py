@@ -40,6 +40,9 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# httpx 在 INFO 级别会记录完整 URL, 其中包含请求签名和主钱包地址
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # 启动失败后退出前的等待秒数 (限制 Docker 重启频率)
@@ -79,7 +82,11 @@ class HedgeBot:
         )
 
         # 加载配置
-        config = get_config()
+        try:
+            config = get_config()
+        except ValueError as e:
+            logger.error(f"配置有误, 请检查 data/accounts.json 和 .env: {e}")
+            return False
         
         # 1. 初始化云端功能（如果启用）
         if config.cloud.enabled:
@@ -188,21 +195,27 @@ class HedgeBot:
                 )
                 logger.info(f"账户 [{account.name}] 云端客户端已创建")
             
-            strategy = DeltaNeutralStrategy(
-                account_config=account,
-                global_config=config.global_config,
-                cloud_client=account_cloud_client or self.cloud_client,
-                data_reporter=account_data_reporter or self.data_reporter,
-                license_manager=self.license_manager if self.cloud_enabled else None,
-            )
+            try:
+                strategy = DeltaNeutralStrategy(
+                    account_config=account,
+                    global_config=config.global_config,
+                    cloud_client=account_cloud_client or self.cloud_client,
+                    data_reporter=account_data_reporter or self.data_reporter,
+                    license_manager=self.license_manager if self.cloud_enabled else None,
+                )
+            except ValueError as e:
+                logger.error(f"账户 [{account.name}] 配置有误, 请检查 data/accounts.json: {e}")
+                return False
             try:
                 await strategy.initialize()
             except AsterDexError as e:
-                if e.code != DEPOSIT_REQUIRED_CODE:
-                    raise
                 logger.error("=" * 60)
-                logger.error(f"  账户 [{account.name}] 主钱包需先入金 (code {DEPOSIT_REQUIRED_CODE})")
-                logger.error("  请先在 AsterDex 从主钱包 (user_address) 入金, 再重启执行器")
+                if e.code == DEPOSIT_REQUIRED_CODE:
+                    logger.error(f"  账户 [{account.name}] 主钱包需先入金 (code {DEPOSIT_REQUIRED_CODE})")
+                    logger.error("  请先在 AsterDex 从主钱包 (user_address) 入金, 再重启执行器")
+                else:
+                    logger.error(f"  账户 [{account.name}] 无法使用 AsterDex: {e}")
+                    logger.error("  No agent found 表示 API 钱包 (signer_address) 没有授权给这个主钱包, 或已被删除")
                 logger.error("=" * 60)
                 return False
             self.strategies.append(strategy)
@@ -451,17 +464,23 @@ async def main():
         # 这样 License 被拒 / 主钱包未入金时约每分钟重试一次, 不会疯狂重启; 问题解决后自动恢复
         if not (args.status or args.once):
             logger.error(f"启动失败, {STARTUP_FAILURE_DELAY} 秒后退出, 由 Docker 重启重试")
+            # 容器里 PID 1 默认忽略 SIGTERM, 不处理的话 docker stop / 重新安装要等满 30 秒
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
             await asyncio.sleep(STARTUP_FAILURE_DELAY)
         return 1
 
-    if args.status:
-        import json
-        status = await bot.get_status()
-        print(json.dumps(status, indent=2, ensure_ascii=False))
-    elif args.once:
-        await bot.run_once()
-    else:
-        await bot.run()
+    try:
+        if args.status:
+            import json
+            status = await bot.get_status()
+            print(json.dumps(status, indent=2, ensure_ascii=False))
+        elif args.once:
+            await bot.run_once()
+        else:
+            await bot.run()
+    finally:
+        for strategy in bot.strategies:
+            await strategy.client.aclose()
     return 0
 
 
