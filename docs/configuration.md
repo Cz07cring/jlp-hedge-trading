@@ -21,10 +21,10 @@
       "name": "Main Account",
       "enabled": true,
       "asterdex": {
-        "chain": "solana",
-        "user_address": "YOUR_WALLET_ADDRESS",
-        "api_key": "YOUR_API_KEY",
-        "api_secret": "YOUR_API_SECRET"
+        "chain": "evm",
+        "user_address": "YOUR_MAIN_WALLET_ADDRESS",
+        "signer_address": "0xYOUR_API_WALLET_ADDRESS",
+        "private_key": "YOUR_API_WALLET_PRIVATE_KEY"
       },
       "trading": {
         "leverage": 1,
@@ -33,7 +33,7 @@
           "enabled": true,
           "order_timeout": 5.0,
           "split_order_enabled": true,
-          "split_order_threshold": 500.0
+          "split_order_threshold": 1500.0
         }
       }
     }
@@ -65,9 +65,16 @@
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `enabled` | Enable maker (limit) orders | true |
-| `order_timeout` | Single order timeout (seconds) | 5.0 |
+| `order_timeout` | How long an order may sit behind the best price before it is re-placed (seconds). An order at the best price keeps its queue position | 5.0 |
 | `split_order_enabled` | Split large orders | true |
-| `split_order_threshold` | Split threshold (USD) | 500.0 |
+| `split_order_threshold` | Split threshold (USD) | 1500.0 |
+| `split_order_min_value` / `split_order_max_value` | Size range of each split order (USD) | 300.0 / 800.0 |
+
+## Protection Against Bad Data
+
+- The executor rejects a hedge target that is zero, missing a symbol, or inconsistent with the JLP value. It never closes shorts because of a zero target.
+- If any symbol has to move by more than 20% of its current short (including the first open), the executor waits for three consistent readings, about two minutes, before it trades.
+- If the JLP balance reads zero while shorts are open, the executor keeps the shorts and sends one alert.
 
 ## Notifications
 

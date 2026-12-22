@@ -250,7 +250,7 @@ class RiskMonitor:
         计算账户净值 = JLP价值 + USDT钱包余额 + 未实现盈亏
 
         Returns:
-            Decimal: 账户净值
+            Decimal: 账户净值; 数据取不全时返回 0, 调用方应跳过而不是当成真实净值
         """
         try:
             # 获取账户信息
@@ -267,6 +267,9 @@ class RiskMonitor:
 
             # 获取 JLP 价格
             jlp_price = await self._get_jlp_price(jlp_amount)
+            if jlp_amount > 0 and jlp_price <= 0:
+                logger.error("计算账户净值失败: 取不到 JLP 价格")
+                return Decimal("0")
             jlp_value = jlp_amount * jlp_price
 
             # 获取 USDT 钱包余额

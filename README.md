@@ -98,7 +98,7 @@ python main.py
     "enabled": true,
     "asterdex": {
       "chain": "evm",
-      "user_address": "0xYOUR_MAIN_WALLET_ADDRESS",
+      "user_address": "YOUR_MAIN_WALLET_ADDRESS",
       "signer_address": "0xYOUR_API_WALLET_ADDRESS",
       "private_key": "YOUR_API_WALLET_PRIVATE_KEY"
     },
@@ -107,7 +107,7 @@ python main.py
       "slippage": 0.001,
       "maker_order": {
         "enabled": true,
-        "order_timeout": 1.0
+        "order_timeout": 5.0
       }
     }
   }],
@@ -119,7 +119,7 @@ python main.py
 }
 ```
 
-AsterDex V3 only accepts `chain: "evm"` accounts: `user_address` is the EVM main wallet (it must have deposited on AsterDex first, otherwise V3 returns `-5050`); `signer_address` / `private_key` are the API wallet used for EIP-712 signing. Keep the private key only in `data/accounts.json` on your server (`chmod 600`). Accounts with `chain: "solana"` are rejected at startup.
+AsterDex V3 signs every request with an EVM API wallet, so `chain` is always `"evm"`. `user_address` is the main wallet that deposited on AsterDex: an EVM address (`0x...`) or a Solana address, written exactly as AsterDex shows it (an account without a deposit gets `-5050`). `signer_address` / `private_key` are the API wallet used for EIP-712 signing and are EVM in both cases. Keep the private key only in `data/accounts.json` on your server (`chmod 600`). Accounts with `chain: "solana"` (the old V1 API key setup) are rejected at startup.
 
 💡 **Tip**: Use the [Config Generator](https://jlp.finance/download) to easily create your configuration.
 
@@ -254,7 +254,7 @@ python main.py
     "enabled": true,
     "asterdex": {
       "chain": "evm",
-      "user_address": "0x你的主钱包地址",
+      "user_address": "你的主钱包地址",
       "signer_address": "0x你的 API 钱包地址",
       "private_key": "你的 API 钱包私钥"
     },
@@ -263,7 +263,7 @@ python main.py
       "slippage": 0.001,
       "maker_order": {
         "enabled": true,
-        "order_timeout": 1.0
+        "order_timeout": 5.0
       }
     }
   }],
@@ -275,7 +275,7 @@ python main.py
 }
 ```
 
-AsterDex V3 只接受 `chain: "evm"` 账户：`user_address` 是 EVM 主钱包（必须先在 AsterDex 入金，否则 V3 返回 `-5050`）；`signer_address` / `private_key` 是用于 EIP-712 签名的 API 钱包。私钥只保存在服务器的 `data/accounts.json`（`chmod 600`）。`chain: "solana"` 的账户启动时直接报错。
+AsterDex V3 的每个请求都由 EVM API 钱包签名，所以 `chain` 固定写 `"evm"`。`user_address` 是在 AsterDex 入过金的主钱包，可以是 EVM 地址（`0x...`）或 Solana 地址，按 AsterDex 显示的原样填写（没有入金时 V3 返回 `-5050`）。`signer_address` / `private_key` 是用于 EIP-712 签名的 API 钱包，两种主钱包都用 EVM 格式。私钥只保存在服务器的 `data/accounts.json`（`chmod 600`）。`chain: "solana"`（旧的 V1 API Key 方式）启动时直接报错。
 
 💡 **提示**：访问 [配置生成器](https://jlp.finance/download) 一键生成完整配置。
 

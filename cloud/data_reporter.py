@@ -121,8 +121,8 @@ class DataReporter:
         after_position: Optional[float] = None,
         reason: Optional[str] = None,
     ):
-        """添加调仓记录（待上报）"""
-        self._rebalance_queue.append({
+        """添加调仓记录（待上报）。没有值的字段不发送: SaaS 会把 null 价格显示成 NaN"""
+        record = {
             "symbol": symbol,
             "side": side,
             "amount": amount,
@@ -131,7 +131,8 @@ class DataReporter:
             "before_position": before_position,
             "after_position": after_position,
             "reason": reason,
-        })
+        }
+        self._rebalance_queue.append({k: v for k, v in record.items() if v is not None})
     
     # ========== 立即上报接口 ==========
     

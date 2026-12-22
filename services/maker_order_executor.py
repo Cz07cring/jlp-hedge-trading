@@ -1,84 +1,105 @@
 """
 Maker 订单执行器
 
-实现纯 Maker 挂单算法:
-1. 使用 GTX (Post-Only) 限价单
-2. 追踪盘口，频繁撤单重挂
-3. 有利追价，不利等待
-4. 部分成交后继续挂剩余
+只挂 post-only (GTX) 单, 价格由撮合端定在己方最优价 (pegPriceType=QUEUE_1)。
+
+- 每个交易对同一时间最多一张挂单, 全程用 client_order_id 跟踪。
+- 挂单还在最优价就一直排队; 只有落后于最优价才撤单重挂, 撤单等于重新排到队尾。
+- 上一张单的最终成交量确认之后才下新单。确认不了就停手, 由策略重新读取持仓再继续。
 """
 
-import logging
 import asyncio
-import time
-import uuid
+import logging
 import random
-from typing import Optional, Tuple, List
-from decimal import Decimal, ROUND_DOWN
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
+from decimal import ROUND_DOWN, Decimal
 from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
 
 from clients.asterdex_client import (
+    MIN_NOTIONAL_CODE,
+    ORDER_NOT_FOUND_CODE,
     AsterDexClient,
+    AsterDexError,
+    OrderResult,
     OrderSide,
     OrderType,
     PositionSide,
     TimeInForce,
-    OrderResult,
 )
-from services.position_manager import PositionDelta
 from services.maker_order_config import MakerOrderConfig
+from services.position_manager import PositionDelta
 
 logger = logging.getLogger(__name__)
 
 # 本执行器挂单的 clientOrderId 前缀, 用于启动/退出时只撤自己的单
 MAKER_CLIENT_ORDER_PREFIX = "maker_"
 
+# 订单不会再变化的状态
+TERMINAL_STATUSES = frozenset({"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"})
 
-async def cancel_own_open_orders(client, trading_pairs) -> int:
+# 开仓单最小金额 (USD): 交易所下限 5, 留出下单瞬间的价格波动
+MIN_OPEN_VALUE = Decimal("5.5")
+
+MAX_CONSECUTIVE_REJECTS = 5
+CONFIRM_ATTEMPTS = 5  # 撤单或下单结果不明时最多核对几次
+NOT_FOUND_LIMIT = 3  # 已确认的挂单连续查不到几次后停手
+QUERY_RETRY_DELAY = 5.0  # 查询失败 (含限频) 后的等待秒数
+
+
+class OrderStateUnknown(Exception):
+    """挂单的最终状态无法确认: 继续下单可能超量, 必须停手并重新读取持仓"""
+
+
+async def cancel_own_open_orders(client, trading_pairs, strict: bool = False) -> int:
     """
     撤销本执行器遗留的挂单 (clientOrderId 以 maker_ 开头), 别人的单只告警不动。
-    单个交易对查询/撤单失败只记日志, 不影响其它交易对。
+    撤完会重新列单, 直到确认没有残留。
+
+    Args:
+        strict: True 时查询失败或仍有残留就抛 OrderStateUnknown; False 时只记日志并继续其它交易对
 
     Returns:
-        int: 成功撤销的数量
+        int: 撤销的数量
     """
     cancelled = 0
     for pair in trading_pairs:
-        try:
-            orders = await client.get_open_orders(pair)
-        except Exception as e:
-            logger.warning(f"[Maker] {pair} 查询挂单失败, 跳过清理: {e}")
-            continue
-
-        foreign = 0
-        for order in orders or []:
-            cid = str(order.get("clientOrderId") or "")
-            if not cid.startswith(MAKER_CLIENT_ORDER_PREFIX):
-                foreign += 1
-                continue
-            order_id = str(order.get("orderId"))
+        problem = f"{pair} 仍有本执行器的挂单没有撤掉"
+        for attempt in range(4):
             try:
-                if await client.cancel_order(pair, order_id=order_id):
-                    cancelled += 1
-                    logger.info(f"[Maker] 撤销遗留挂单 {pair} #{order_id} ({cid})")
+                orders = await client.get_open_orders(pair)
             except Exception as e:
-                logger.warning(f"[Maker] 撤销遗留挂单 {pair} #{order_id} 失败: {e}")
-
-        if foreign:
-            logger.warning(
-                f"[Maker] {pair} 有 {foreign} 笔非本执行器的挂单, 未处理。"
-                f"同一账户只能由一个执行器交易, 请确认没有其它程序或旧容器在运行"
-            )
+                problem = f"{pair} 查询挂单失败: {e}"
+                break
+            own = [o for o in orders if str(o.get("clientOrderId") or "").startswith(MAKER_CLIENT_ORDER_PREFIX)]
+            if attempt == 0 and len(own) < len(orders):
+                logger.warning(
+                    f"[Maker] {pair} 有 {len(orders) - len(own)} 笔非本执行器的挂单, 未处理。"
+                    f"同一账户只能由一个执行器交易, 请确认没有其它程序或旧容器在运行"
+                )
+            if not own:
+                problem = None
+                break
+            if attempt == 3:
+                break
+            for order in own:
+                if await client.cancel_order(pair, order_id=str(order["orderId"])):
+                    cancelled += 1
+                    logger.info(f"[Maker] 撤销遗留挂单 {pair} #{order['orderId']} ({order['clientOrderId']})")
+        if problem and strict:
+            raise OrderStateUnknown(problem)
+        if problem:
+            logger.error(f"[Maker] {problem}")
     return cancelled
 
 
 class MakerExecutionStatus(Enum):
     """Maker 订单执行状态"""
-    SUCCESS = "success"           # 完全成交
-    PARTIAL = "partial"           # 部分成交 (超时)
-    FAILED = "failed"             # 失败
-    SKIPPED = "skipped"           # 跳过 (数量太小)
+    SUCCESS = "success"  # 完成 (达到 partial_fill_threshold)
+    PARTIAL = "partial"  # 未完成或状态不明, 应尽快重新读取持仓再继续
+    FAILED = "failed"  # 被交易所连续拒单且没有成交
+    SKIPPED = "skipped"  # 数量或金额低于交易所下限
 
 
 @dataclass
@@ -89,9 +110,47 @@ class MakerExecutionResult:
     target_quantity: Decimal
     filled_quantity: Decimal
     average_price: Decimal
-    iterations: int                # 撤单重挂次数
-    elapsed_seconds: float         # 总耗时
+    iterations: int  # 撤单重挂次数
+    elapsed_seconds: float
     error: Optional[str] = None
+    orders: List[OrderResult] = field(default_factory=list)
+
+
+@dataclass
+class _WorkingOrder:
+    """当前这张挂单"""
+    client_order_id: str
+    order_id: str
+    quantity: Decimal
+    price: Decimal
+    status: str
+    executed: Decimal
+
+
+@dataclass
+class _Leg:
+    """一个交易对本轮的执行进度"""
+    trading_pair: str
+    side: OrderSide
+    target: Decimal
+    price: Decimal  # 估算金额用的参考价, 有挂单后换成挂单价
+    deadline: float
+    filled: Decimal = Decimal("0")
+    value: Decimal = Decimal("0")
+    rejects: int = 0  # 连续被拒次数
+    idle_requotes: int = 0  # 连续没有成交的重挂次数
+    requotes: int = 0
+    below_minimum: bool = False
+    error: Optional[str] = None
+    orders: List[OrderResult] = field(default_factory=list)
+
+    @property
+    def remaining(self) -> Decimal:
+        return self.target - self.filled
+
+    @property
+    def opening(self) -> bool:
+        return self.side == OrderSide.SELL
 
 
 class MakerOrderExecutor:
@@ -157,639 +216,269 @@ class MakerOrderExecutor:
 
         return rounded
 
-    def _round_price(self, trading_pair: str, price: Decimal) -> Decimal:
-        """根据交易对精度要求格式化价格"""
-        precision = self.config.price_precision.get(trading_pair, 2)
-        factor = Decimal(10) ** precision
-        return (price * factor).to_integral_value() / factor
+    def _next_quantity(self, leg: _Leg) -> Decimal:
+        """下一张单的数量; 0 表示这条腿已经完成或剩余部分低于交易所下限"""
+        remaining = self._round_quantity(leg.trading_pair, leg.remaining)
+        value = remaining * leg.price
+        if leg.below_minimum or (leg.opening and value < MIN_OPEN_VALUE):
+            return Decimal("0")
 
-    def _split_order(
-        self,
-        trading_pair: str,
-        quantity: Decimal,
-        price: Decimal,
-    ) -> List[Decimal]:
+        cfg = self.config
+        largest = Decimal(str(cfg.split_order_max_value))
+        if (
+            not cfg.split_order_enabled
+            or leg.target * leg.price < Decimal(str(cfg.split_order_threshold))
+            or value <= largest
+        ):
+            return remaining
+
+        low, high = cfg.split_order_min_value, cfg.split_order_max_value
+        size = random.uniform(low, high) if cfg.split_order_random else (low + high) / 2
+        quantity = self._round_quantity(leg.trading_pair, Decimal(str(size)) / leg.price)
+        # 尾单低于交易所下限会下不出去, 并进这一张
+        if quantity == 0 or (remaining - quantity) * leg.price < MIN_OPEN_VALUE:
+            return remaining
+        return quantity
+
+    async def _place(self, leg: _Leg, quantity: Decimal) -> Optional[_WorkingOrder]:
         """
-        拆分大额订单
-
-        Args:
-            trading_pair: 交易对
-            quantity: 总数量
-            price: 当前价格
+        在己方最优价挂一张 post-only 单
 
         Returns:
-            List[Decimal]: 拆分后的数量列表
+            挂单; 被交易所拒绝时返回 None 并累计 leg.rejects
+
+        Raises:
+            OrderStateUnknown: 请求发出后没有结果, 按 client_order_id 也查不到
         """
-        if not self.config.split_order_enabled:
-            return [quantity]
-
-        # 计算订单价值
-        order_value = float(quantity * price)
-
-        # 小于阈值，不拆分
-        if order_value < self.config.split_order_threshold:
-            return [quantity]
-
-        # 计算需要拆分成多少笔
-        min_val = self.config.split_order_min_value
-        max_val = self.config.split_order_max_value
-
-        split_quantities = []
-        remaining_value = order_value
-
-        while remaining_value > 0:
-            if remaining_value <= max_val:
-                # 剩余金额不足最大值，全部下单
-                split_value = remaining_value
-            elif self.config.split_order_random:
-                # 随机金额
-                split_value = random.uniform(min_val, max_val)
-            else:
-                # 固定金额
-                split_value = (min_val + max_val) / 2
-
-            # 计算对应的数量
-            split_qty = Decimal(str(split_value)) / price
-            split_qty = self._round_quantity(trading_pair, split_qty)
-
-            if split_qty > 0:
-                # 不能超过剩余数量
-                remaining_qty = Decimal(str(remaining_value)) / price
-                if split_qty > remaining_qty:
-                    split_qty = self._round_quantity(trading_pair, remaining_qty)
-
-                if split_qty > 0:
-                    split_quantities.append(split_qty)
-                    remaining_value -= float(split_qty * price)
-            else:
-                break
-
-        if not split_quantities:
-            return [quantity]
-
-        logger.info(
-            f"[Maker] {trading_pair} 拆单: ${order_value:.2f} -> "
-            f"{len(split_quantities)} 笔, 数量: {[float(q) for q in split_quantities]}"
-        )
-
-        return split_quantities
-
-    async def _get_orderbook(self, trading_pair: str) -> Tuple[Decimal, Decimal]:
-        """
-        获取盘口 bid1/ask1
-
-        Returns:
-            Tuple[bid1, ask1]
-        """
-        depth = await self.client.get_depth(trading_pair, limit=5)
-
-        bids = depth.get("bids", [])
-        asks = depth.get("asks", [])
-
-        if not bids or not asks:
-            raise ValueError(f"{trading_pair} 盘口数据为空")
-
-        bid1 = Decimal(str(bids[0][0]))
-        ask1 = Decimal(str(asks[0][0]))
-
-        return bid1, ask1
-
-    def _should_replace_order(
-        self,
-        side: OrderSide,
-        order_price: Decimal,
-        current_best_price: Decimal,
-    ) -> Tuple[bool, str]:
-        """
-        判断是否需要撤单重挂
-
-        Args:
-            side: 订单方向
-            order_price: 当前挂单价格
-            current_best_price: 当前盘口最优价
-
-        Returns:
-            Tuple[是否需要重挂, 原因]
-        """
-        if order_price == 0:
-            return False, ""
-
-        price_change = abs(current_best_price - order_price) / order_price
-
-        # 有利追价
-        if side == OrderSide.SELL:
-            # 开空: 价格上涨是有利的 (可以卖更高价)
-            if current_best_price > order_price:
-                return True, f"追价: ask1 上涨 {order_price} -> {current_best_price}"
-        else:
-            # 平空: 价格下跌是有利的 (可以买更低价)
-            if current_best_price < order_price:
-                return True, f"追价: bid1 下跌 {order_price} -> {current_best_price}"
-
-        # 盘口变化超过容忍度
-        if price_change > self.config.price_tolerance:
-            return True, f"盘口变化 {price_change:.4%} > {self.config.price_tolerance:.4%}"
-
-        return False, ""
-
-    async def _get_order_status(
-        self,
-        trading_pair: str,
-        order_id: str,
-    ) -> Tuple[str, Decimal]:
-        """
-        获取订单状态和已成交数量
-
-        Returns:
-            Tuple[状态, 已成交数量]
-        """
-        try:
-            order = await self.client.get_order(trading_pair, order_id=order_id)
-            status = order.get("status", "UNKNOWN")
-            filled = Decimal(str(order.get("executedQty", "0")))
-            return status, filled
-        except Exception as e:
-            error_msg = str(e)
-            # 订单不存在，可能已成交或已撤销
-            if "Unknown order" in error_msg or "Order does not exist" in error_msg:
-                logger.info(f"订单 {order_id} 已不存在，可能已成交")
-                return "NOT_FOUND", Decimal("0")
-            logger.warning(f"查询订单状态失败: {e}")
-            return "UNKNOWN", Decimal("0")
-
-    async def _position_size(
-        self,
-        trading_pair: str,
-        position_side: PositionSide,
-    ) -> Optional[Decimal]:
-        """当前该方向持仓的绝对数量; 查询失败返回 None"""
-        try:
-            positions = await self.client.get_positions(trading_pair)
-        except Exception as e:
-            logger.warning(f"[Maker] {trading_pair} 查询持仓失败: {e}")
-            return None
-        return sum(
-            (
-                abs(p.quantity)
-                for p in positions
-                if p.symbol == trading_pair and p.position_side == position_side.value
-            ),
-            Decimal("0"),
-        )
-
-    async def _reconcile_vanished_order(
-        self,
-        trading_pair: str,
-        side: OrderSide,
-        position_side: PositionSide,
-        start_size: Optional[Decimal],
-        total_filled: Decimal,
-        remaining: Decimal,
-    ) -> Optional[Decimal]:
-        """
-        订单在交易所查不到时 (已成交、已撤或 GTX 过期被清理都有可能),
-        按本轮开始以来的持仓变化算出这张单的实际成交量。无法确认时返回 None。
-        """
-        if start_size is None:
-            return None
-        current = await self._position_size(trading_pair, position_side)
-        if current is None:
-            return None
-        # SELL 开空: 空单变大; BUY 平空: 空单变小
-        moved = current - start_size if side == OrderSide.SELL else start_size - current
-        return min(max(moved - total_filled, Decimal("0")), remaining)
-
-    async def _place_maker_order(
-        self,
-        trading_pair: str,
-        side: OrderSide,
-        quantity: Decimal,
-        price: Decimal,
-        position_side: PositionSide,
-        reduce_only: bool = False,
-    ) -> OrderResult:
-        """
-        下 Maker 订单 (GTX/Post-Only)
-        """
-        client_order_id = f"{MAKER_CLIENT_ORDER_PREFIX}{uuid.uuid4().hex[:16]}"
-
+        cid = f"{MAKER_CLIENT_ORDER_PREFIX}{uuid.uuid4().hex[:16]}"
         result = await self.client.place_order(
-            symbol=trading_pair,
-            side=side,
+            symbol=leg.trading_pair,
+            side=leg.side,
             order_type=OrderType.LIMIT,
             quantity=quantity,
-            price=price,
-            position_side=position_side,
-            time_in_force=TimeInForce.GTX,  # Post-Only
-            reduce_only=reduce_only,
-            client_order_id=client_order_id,
+            price=Decimal("0"),  # 价格由 QUEUE_1 决定, 但接口要求必须传 price
+            position_side=PositionSide.SHORT,
+            time_in_force=TimeInForce.GTX,
+            reduce_only=not leg.opening,
+            client_order_id=cid,
+            peg_price_type="QUEUE_1",
         )
 
-        return result
+        if result.outcome_unknown:
+            info = await self._find_after_unknown_outcome(leg, cid, result.error)
+            order = _WorkingOrder(
+                client_order_id=cid,
+                order_id=str(info.get("orderId", "")),
+                quantity=quantity,
+                price=Decimal(str(info["price"])),
+                status=info["status"],
+                executed=Decimal(str(info.get("executedQty", "0"))),
+            )
+        elif result.success:
+            order = _WorkingOrder(
+                client_order_id=cid,
+                order_id=result.order_id,
+                quantity=quantity,
+                price=result.price,
+                status=result.status,
+                executed=result.filled_quantity,
+            )
+        else:
+            leg.error = result.error
+            if result.error_code == MIN_NOTIONAL_CODE:
+                leg.below_minimum = True
+            else:
+                leg.rejects += 1
+            return None
 
-    async def _execute_maker_loop(
-        self,
-        trading_pair: str,
-        side: OrderSide,
-        target_quantity: Decimal,
-        position_side: PositionSide,
-        reduce_only: bool = False,
-    ) -> MakerExecutionResult:
+        leg.price = order.price
+        logger.info(f"[Maker] {leg.trading_pair} 挂单: {leg.side.value} {quantity} @ {order.price}")
+        return order
+
+    async def _find_after_unknown_outcome(self, leg: _Leg, cid: str, reason: Optional[str]) -> Dict[str, Any]:
+        """下单请求没有明确结果时, 按 client_order_id 查它是否已经在交易所"""
+        for attempt in range(CONFIRM_ATTEMPTS):
+            await asyncio.sleep(1 + attempt)
+            try:
+                info = await self.client.get_order(leg.trading_pair, client_order_id=cid)
+                logger.info(f"[Maker] {leg.trading_pair} 下单应答丢失, 已找到该挂单, 继续跟踪")
+                return info
+            except AsterDexError as e:
+                logger.warning(f"[Maker] {leg.trading_pair} 核对下单结果: {e.message}")
+        raise OrderStateUnknown(f"下单结果未知 ({reason})")
+
+    async def _best_price(self, leg: _Leg) -> Optional[Decimal]:
+        """己方最优价; 查不到返回 None"""
+        try:
+            book = await self.client.get_book_ticker(leg.trading_pair)
+            return Decimal(str(book["askPrice"] if leg.opening else book["bidPrice"]))
+        except (AsterDexError, KeyError, ArithmeticError) as e:
+            logger.warning(f"[Maker] {leg.trading_pair} 获取盘口失败: {e}")
+            return None
+
+    def _requote_reason(
+        self, leg: _Leg, order: _WorkingOrder, best: Optional[Decimal], behind_since: Optional[float]
+    ) -> Tuple[Optional[str], Optional[float]]:
         """
-        Maker 订单执行核心循环
-
-        Args:
-            trading_pair: 交易对
-            side: 订单方向 (BUY/SELL)
-            target_quantity: 目标数量
-            position_side: 持仓方向
-            reduce_only: 是否只减仓
+        对比盘口判断要不要重挂
 
         Returns:
-            MakerExecutionResult: 执行结果
+            (重挂原因或 None, 从何时开始落后于最优价或 None)
         """
-        start_time = time.time()
-        total_filled = Decimal("0")
-        total_value = Decimal("0")  # 用于计算均价
-        remaining = target_quantity
-        iterations = 0
-        current_order_id: Optional[str] = None
-        current_order_price = Decimal("0")
-        # 本轮开始时的持仓, 用于订单查不到时核对实际成交
-        start_size = await self._position_size(trading_pair, position_side)
-        position_unknown = False
+        now = asyncio.get_running_loop().time()
+        if now >= leg.deadline:
+            return "总超时", behind_since
+        if best is None:
+            return None, behind_since
 
-        logger.info(
-            f"[Maker] 开始执行: {trading_pair} {side.value} "
-            f"数量={target_quantity} reduce_only={reduce_only}"
-        )
+        # 卖单: 有人挂得更低就是落后; 买单: 有人挂得更高就是落后
+        gap = (order.price - best if leg.opening else best - order.price) / order.price
+        if gap <= 0:
+            return None, None
+        if gap > Decimal(str(self.config.price_tolerance)):
+            return f"落后最优价 {float(gap):.4%} ({order.price} -> {best})", behind_since
+        behind_since = now if behind_since is None else behind_since
+        if now - behind_since >= self.config.order_timeout:
+            return f"落后最优价超过 {self.config.order_timeout:g}s ({order.price} -> {best})", behind_since
+        return None, behind_since
 
+    async def _work(self, leg: _Leg, order: _WorkingOrder) -> None:
+        """跟踪一张挂单直到它结束, 并把成交量计入 leg"""
+        cancelled_by_us = False
         try:
-            while (
-                remaining > 0
-                and iterations < self.config.max_iterations
-                and not position_unknown
-            ):
-                elapsed = time.time() - start_time
+            cancelled_by_us = await self._watch(leg, order)
+        finally:
+            # 不是自己撤的又没有成交 (GTX 作废等): 按被拒处理, 连续多次就停
+            self._settle(leg, order, rejected=order.executed == 0 and not cancelled_by_us)
 
-                # 检查总超时
-                if elapsed > self.config.total_timeout:
-                    logger.warning(
-                        f"[Maker] {trading_pair} 总超时 ({elapsed:.1f}s), "
-                        f"已成交 {total_filled}/{target_quantity}"
-                    )
+    async def _watch(self, leg: _Leg, order: _WorkingOrder) -> bool:
+        """等挂单结束; 落后于盘口或到期时撤单。返回是否由自己撤单"""
+        interval = self.config.check_interval_ms / 1000
+        delay = interval
+        behind_since = None
+        not_found = 0
+
+        while order.status not in TERMINAL_STATUSES:
+            await asyncio.sleep(delay)
+            delay = interval
+            info, best = await asyncio.gather(
+                self.client.get_order(leg.trading_pair, client_order_id=order.client_order_id),
+                self._best_price(leg),
+                return_exceptions=True,
+            )
+            if isinstance(info, dict):
+                self._update(order, info)
+                if order.status in TERMINAL_STATUSES:
                     break
-
-                # 获取盘口
-                try:
-                    bid1, ask1 = await self._get_orderbook(trading_pair)
-                except Exception as e:
-                    logger.warning(f"[Maker] 获取盘口失败: {e}, 等待重试")
-                    await asyncio.sleep(1)
+                not_found = 0
+                leg.rejects = 0
+            elif not isinstance(info, AsterDexError):
+                raise info
+            elif info.code == ORDER_NOT_FOUND_CODE:
+                not_found += 1
+                if not_found >= NOT_FOUND_LIMIT:
+                    raise OrderStateUnknown("交易所查不到已确认的挂单")
+                continue
+            else:
+                logger.warning(f"[Maker] {leg.trading_pair} 查询挂单失败, 稍后重试: {info.message}")
+                delay = QUERY_RETRY_DELAY
+                if asyncio.get_running_loop().time() < leg.deadline:
                     continue
 
-                # 确定挂单价格
-                if side == OrderSide.SELL:
-                    best_price = ask1  # 开空挂卖一
-                else:
-                    best_price = bid1  # 平空挂买一
+            reason, behind_since = self._requote_reason(leg, order, best, behind_since)
+            if reason:
+                logger.info(f"[Maker] {leg.trading_pair} 撤单: {reason}")
+                await self._cancel(leg, order)
+                leg.requotes += 1
+                return True
+        return False
 
-                best_price = self._round_price(trading_pair, best_price)
-
-                # 如果已有挂单，检查是否需要撤单重挂
-                if current_order_id:
-                    should_replace, reason = self._should_replace_order(
-                        side, current_order_price, best_price
-                    )
-
-                    if should_replace:
-                        # 先查询订单状态，获取已成交数量
-                        status, filled = await self._get_order_status(
-                            trading_pair, current_order_id
-                        )
-
-                        if status in ["FILLED", "CANCELED", "EXPIRED", "REJECTED"]:
-                            # 订单已结束
-                            if filled > 0:
-                                total_filled += filled
-                                total_value += filled * current_order_price
-                                remaining -= filled
-                                logger.info(
-                                    f"[Maker] {trading_pair} 订单已结束, "
-                                    f"成交 {filled}, 剩余 {remaining}"
-                                )
-                            current_order_id = None
-                            current_order_price = Decimal("0")
-                            continue
-
-                        if status == "NOT_FOUND":
-                            actual = await self._reconcile_vanished_order(
-                                trading_pair, side, position_side, start_size, total_filled, remaining
-                            )
-                            if actual is None:
-                                logger.warning(
-                                    f"[Maker] {trading_pair} 订单已不存在且无法核对持仓, 本轮停止, 下个周期按真实持仓重算"
-                                )
-                                position_unknown = True
-                            else:
-                                logger.info(f"[Maker] {trading_pair} 订单已不存在, 按持仓核对成交 {actual}")
-                                total_filled += actual
-                                total_value += actual * current_order_price
-                                remaining -= actual
-                            current_order_id = None
-                            current_order_price = Decimal("0")
-                            continue
-
-                        # 撤单
-                        logger.info(f"[Maker] {trading_pair} 撤单: {reason}")
-                        cancelled = await self.client.cancel_order(
-                            trading_pair, order_id=current_order_id
-                        )
-
-                        if cancelled:
-                            # 更新已成交数量
-                            if filled > 0:
-                                total_filled += filled
-                                total_value += filled * current_order_price
-                                remaining -= filled
-                            iterations += 1
-                            current_order_id = None
-                            current_order_price = Decimal("0")
-                        else:
-                            # 撤单失败，可能已成交，查询最新状态
-                            status2, filled2 = await self._get_order_status(
-                                trading_pair, current_order_id
-                            )
-                            actual_filled = Decimal("0")
-                            if status2 == "FILLED":
-                                actual_filled = filled2
-                            elif status2 == "NOT_FOUND":
-                                reconciled = await self._reconcile_vanished_order(
-                                    trading_pair, side, position_side,
-                                    start_size, total_filled, remaining,
-                                )
-                                if reconciled is None:
-                                    position_unknown = True
-                                else:
-                                    actual_filled = reconciled
-                            if actual_filled > 0:
-                                total_filled += actual_filled
-                                total_value += actual_filled * current_order_price
-                                remaining -= actual_filled
-                                logger.info(
-                                    f"[Maker] {trading_pair} 撤单失败但订单已成交: {actual_filled}"
-                                )
-                            current_order_id = None
-                            current_order_price = Decimal("0")
-                            iterations += 1
-                            continue
-
-                # 检查剩余数量是否太小
-                rounded_remaining = self._round_quantity(trading_pair, remaining)
-                if rounded_remaining == 0:
-                    logger.info(
-                        f"[Maker] {trading_pair} 剩余数量 {remaining} 小于最小下单量, "
-                        f"已成交 {total_filled}/{target_quantity}"
-                    )
-                    break
-
-                # 没有挂单或刚撤单，下新单
-                if current_order_id is None:
-                    result = await self._place_maker_order(
-                        trading_pair=trading_pair,
-                        side=side,
-                        quantity=rounded_remaining,
-                        price=best_price,
-                        position_side=position_side,
-                        reduce_only=reduce_only,
-                    )
-
-                    if result.success:
-                        current_order_id = result.order_id
-                        current_order_price = best_price
-                        logger.info(
-                            f"[Maker] {trading_pair} 挂单: "
-                            f"{side.value} {rounded_remaining} @ {best_price}"
-                        )
-
-                        # 如果是 GTX 被拒绝 (变成 taker)，订单不会成功
-                        if result.status == "REJECTED":
-                            logger.warning(
-                                f"[Maker] {trading_pair} GTX 被拒绝, 盘口可能已变化"
-                            )
-                            current_order_id = None
-                            current_order_price = Decimal("0")
-                            await asyncio.sleep(0.1)
-                            continue
-
-                    else:
-                        logger.warning(
-                            f"[Maker] {trading_pair} 下单失败: {result.error}"
-                        )
-                        # 等待后重试
-                        await asyncio.sleep(0.5)
-                        continue
-
-                # 等待并检查订单状态
-                order_start = time.time()
-                while time.time() - order_start < self.config.order_timeout:
-                    await asyncio.sleep(self.config.check_interval_ms / 1000)
-
-                    # 检查订单状态
-                    status, filled = await self._get_order_status(
-                        trading_pair, current_order_id
-                    )
-
-                    if status == "FILLED":
-                        # 完全成交
-                        total_filled += filled
-                        total_value += filled * current_order_price
-                        remaining -= filled
-                        current_order_id = None
-                        current_order_price = Decimal("0")
-                        logger.info(
-                            f"[Maker] {trading_pair} 完全成交: {filled}, "
-                            f"总成交 {total_filled}/{target_quantity}"
-                        )
-                        break
-
-                    elif status in ["CANCELED", "EXPIRED", "REJECTED"]:
-                        # 订单已结束
-                        if filled > 0:
-                            total_filled += filled
-                            total_value += filled * current_order_price
-                            remaining -= filled
-                        current_order_id = None
-                        current_order_price = Decimal("0")
-                        break
-
-                    elif status == "NOT_FOUND":
-                        actual = await self._reconcile_vanished_order(
-                            trading_pair, side, position_side, start_size, total_filled, remaining
-                        )
-                        if actual is None:
-                            logger.warning(
-                                f"[Maker] {trading_pair} 订单已不存在且无法核对持仓, 本轮停止, 下个周期按真实持仓重算"
-                            )
-                            position_unknown = True
-                        else:
-                            logger.info(f"[Maker] {trading_pair} 订单已不存在, 按持仓核对成交 {actual}")
-                            total_filled += actual
-                            total_value += actual * current_order_price
-                            remaining -= actual
-                        current_order_id = None
-                        current_order_price = Decimal("0")
-                        break
-
-                    elif status == "PARTIALLY_FILLED":
-                        # 部分成交，检查盘口是否需要重挂
-                        try:
-                            new_bid1, new_ask1 = await self._get_orderbook(trading_pair)
-                            new_best = new_ask1 if side == OrderSide.SELL else new_bid1
-                            should_replace, _ = self._should_replace_order(
-                                side, current_order_price, new_best
-                            )
-                            if should_replace:
-                                break  # 跳出等待循环，进入撤单重挂
-                        except Exception:
-                            pass
-
-                # 单次挂单超时，撤单重挂
-                if current_order_id and time.time() - order_start >= self.config.order_timeout:
-                    logger.info(
-                        f"[Maker] {trading_pair} 单次超时 ({self.config.order_timeout}s), 撤单重挂"
-                    )
-                    # 获取最新成交数量
-                    status, filled = await self._get_order_status(
-                        trading_pair, current_order_id
-                    )
-
-                    # 订单已不存在: 按持仓核对实际成交
-                    if status == "NOT_FOUND":
-                        actual = await self._reconcile_vanished_order(
-                            trading_pair, side, position_side, start_size, total_filled, remaining
-                        )
-                        if actual is None:
-                            logger.warning(
-                                f"[Maker] {trading_pair} 订单已不存在且无法核对持仓, 本轮停止, 下个周期按真实持仓重算"
-                            )
-                            position_unknown = True
-                        else:
-                            logger.info(f"[Maker] {trading_pair} 订单已不存在, 按持仓核对成交 {actual}")
-                            total_filled += actual
-                            total_value += actual * current_order_price
-                            remaining -= actual
-                        current_order_id = None
-                        current_order_price = Decimal("0")
-                        continue
-
-                    # 如果已完全成交
-                    if status == "FILLED":
-                        total_filled += filled
-                        total_value += filled * current_order_price
-                        remaining -= filled
-                        current_order_id = None
-                        current_order_price = Decimal("0")
-                        logger.info(
-                            f"[Maker] {trading_pair} 超时前已成交: {filled}"
-                        )
-                        continue
-
-                    # 撤单
-                    cancelled = await self.client.cancel_order(
-                        trading_pair, order_id=current_order_id
-                    )
-
-                    if not cancelled:
-                        # 撤单失败，可能已成交
-                        status2, filled2 = await self._get_order_status(
-                            trading_pair, current_order_id
-                        )
-                        actual_filled = Decimal("0")
-                        if status2 == "FILLED":
-                            actual_filled = filled2
-                        elif status2 == "NOT_FOUND":
-                            reconciled = await self._reconcile_vanished_order(
-                                trading_pair, side, position_side,
-                                start_size, total_filled, remaining,
-                            )
-                            if reconciled is None:
-                                position_unknown = True
-                            else:
-                                actual_filled = reconciled
-                        if actual_filled > 0:
-                            total_filled += actual_filled
-                            total_value += actual_filled * current_order_price
-                            remaining -= actual_filled
-                            logger.info(
-                                f"[Maker] {trading_pair} 撤单失败但订单已成交: {actual_filled}"
-                            )
-                        current_order_id = None
-                        current_order_price = Decimal("0")
-                        iterations += 1
-                        continue
-
-                    # 撤单成功，更新成交数量
-                    if filled > 0:
-                        total_filled += filled
-                        total_value += filled * current_order_price
-                        remaining -= filled
-
-                    iterations += 1
-                    current_order_id = None
-                    current_order_price = Decimal("0")
-
-        except Exception as e:
-            logger.error(f"[Maker] {trading_pair} 执行异常: {e}")
-            # 尝试撤销当前订单
-            if current_order_id:
+    async def _cancel(self, leg: _Leg, order: _WorkingOrder) -> None:
+        """撤单并确认最终成交量; 确认不了抛 OrderStateUnknown"""
+        for attempt in range(CONFIRM_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(attempt)
+            receipt = await self.client.cancel_order(leg.trading_pair, client_order_id=order.client_order_id)
+            if not receipt:
+                # 撤不掉多半是已经成交, 以查询结果为准
                 try:
-                    await self.client.cancel_order(trading_pair, order_id=current_order_id)
-                except Exception:
-                    pass
+                    receipt = await self.client.get_order(leg.trading_pair, client_order_id=order.client_order_id)
+                except AsterDexError as e:
+                    logger.warning(f"[Maker] {leg.trading_pair} 核对撤单结果: {e.message}")
+                    continue
+            self._update(order, receipt)
+            if order.status in TERMINAL_STATUSES:
+                return
+        raise OrderStateUnknown("撤单结果无法确认")
 
-            return MakerExecutionResult(
-                symbol=trading_pair,
-                status=MakerExecutionStatus.FAILED,
-                target_quantity=target_quantity,
-                filled_quantity=total_filled,
-                average_price=total_value / total_filled if total_filled > 0 else Decimal("0"),
-                iterations=iterations,
-                elapsed_seconds=time.time() - start_time,
-                error=str(e),
-            )
+    @staticmethod
+    def _update(order: _WorkingOrder, info: Dict[str, Any]) -> None:
+        order.status = info["status"]
+        # 成交量只会增加; 防止乱序的旧应答把它改小
+        order.executed = max(order.executed, Decimal(str(info.get("executedQty", "0"))))
 
-        # 计算结果
-        elapsed = time.time() - start_time
-        fill_ratio = total_filled / target_quantity if target_quantity > 0 else Decimal("0")
-        avg_price = total_value / total_filled if total_filled > 0 else Decimal("0")
-
-        if fill_ratio >= Decimal(str(self.config.partial_fill_threshold)):
-            status = MakerExecutionStatus.SUCCESS
-        elif total_filled > 0:
-            status = MakerExecutionStatus.PARTIAL
+    @staticmethod
+    def _settle(leg: _Leg, order: _WorkingOrder, rejected: bool) -> None:
+        """把挂单计入这条腿。状态不明而中断时, 计入的是已知成交量 (下限)"""
+        leg.filled += order.executed
+        leg.value += order.executed * order.price  # post-only 单只会按挂单价成交
+        if order.executed > 0:
+            leg.rejects = 0
+            leg.idle_requotes = 0
         else:
-            status = MakerExecutionStatus.FAILED
-
+            leg.idle_requotes += 1
+            if rejected:
+                leg.rejects += 1
+                leg.error = f"挂单未成交即失效 ({order.status})"
+        leg.orders.append(OrderResult(
+            success=True,
+            order_id=order.order_id,
+            client_order_id=order.client_order_id,
+            symbol=leg.trading_pair,
+            side=leg.side.value,
+            type=OrderType.LIMIT.value,
+            quantity=order.quantity,
+            price=order.price,
+            filled_quantity=order.executed,
+            average_price=order.price if order.executed > 0 else None,
+            status=order.status,
+        ))
         logger.info(
-            f"[Maker] {trading_pair} 执行完成: "
-            f"成交 {total_filled}/{target_quantity} ({float(fill_ratio):.1%}), "
-            f"均价 {avg_price}, 耗时 {elapsed:.1f}s, 重挂 {iterations} 次"
+            f"[Maker] {leg.trading_pair} 挂单结束 {order.status}: 成交 {order.executed}/{order.quantity}, "
+            f"累计 {leg.filled}/{leg.target}"
         )
 
-        return MakerExecutionResult(
-            symbol=trading_pair,
-            status=status,
-            target_quantity=target_quantity,
-            filled_quantity=total_filled,
-            average_price=avg_price,
-            iterations=iterations,
-            elapsed_seconds=elapsed,
-        )
+    async def _run_leg(self, leg: _Leg) -> bool:
+        """
+        逐张挂单直到完成
+
+        Returns:
+            bool: False 表示因连续被拒而放弃
+        """
+        loop = asyncio.get_running_loop()
+        while True:
+            quantity = self._next_quantity(leg)
+            if quantity == 0:
+                return True
+            if loop.time() >= leg.deadline:
+                leg.error = f"总超时 ({self.config.total_timeout:g}s)"
+                return True
+            if leg.idle_requotes >= self.config.max_iterations:
+                leg.error = f"连续重挂 {leg.idle_requotes} 次没有成交"
+                return True
+
+            order = await self._place(leg, quantity)
+            if order:
+                await self._work(leg, order)
+            if leg.rejects >= MAX_CONSECUTIVE_REJECTS:
+                logger.error(f"[Maker] {leg.trading_pair} 连续 {leg.rejects} 次被拒, 停止: {leg.error}")
+                return False
+            if leg.rejects:
+                await asyncio.sleep(0.5 * 2 ** (leg.rejects - 1))
 
     async def execute_delta(self, delta: PositionDelta) -> MakerExecutionResult:
         """
-        执行单个调仓 (支持拆单)
+        执行单个调仓
 
         Args:
             delta: 仓位差异
@@ -797,18 +486,24 @@ class MakerOrderExecutor:
         Returns:
             MakerExecutionResult: 执行结果
         """
-        symbol = delta.symbol
-        trading_pair = self._get_trading_pair(symbol)
-        quantity = abs(delta.delta)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        pair = self._get_trading_pair(delta.symbol)
+        target = self._round_quantity(pair, abs(delta.delta))
+        leg = _Leg(
+            trading_pair=pair,
+            side=OrderSide.SELL if delta.delta > 0 else OrderSide.BUY,
+            target=target,
+            price=abs(delta.delta_value_usd / delta.delta) if delta.delta else Decimal("0"),
+            deadline=started + self.config.total_timeout,
+        )
 
-        # 检查最小数量
-        rounded_qty = self._round_quantity(trading_pair, quantity)
-        if rounded_qty == 0:
-            logger.info(f"[Maker] {symbol} 数量 {quantity} 小于最小下单量，跳过")
+        if self._next_quantity(leg) == 0:
+            logger.info(f"[Maker] {delta.symbol} 差异 {delta.delta:+f} 低于交易所下限，跳过")
             return MakerExecutionResult(
-                symbol=trading_pair,
+                symbol=pair,
                 status=MakerExecutionStatus.SKIPPED,
-                target_quantity=quantity,
+                target_quantity=abs(delta.delta),
                 filled_quantity=Decimal("0"),
                 average_price=Decimal("0"),
                 iterations=0,
@@ -816,139 +511,44 @@ class MakerOrderExecutor:
                 error="数量小于最小下单量",
             )
 
-        logger.info(f"[Maker] 执行调仓: {symbol} delta={delta.delta:+.6f}")
-
-        # 获取当前价格用于拆单计算
+        logger.info(f"[Maker] 执行调仓: {delta.symbol} {leg.side.value} {target}")
+        accepted = True
+        interrupted = False
         try:
-            bid1, ask1 = await self._get_orderbook(trading_pair)
-            current_price = ask1 if delta.delta > 0 else bid1
-        except Exception:
-            # 获取价格失败，不拆单
-            current_price = Decimal("0")
-
-        # 拆分订单
-        if current_price > 0:
-            split_quantities = self._split_order(trading_pair, rounded_qty, current_price)
-        else:
-            split_quantities = [rounded_qty]
-
-        # 执行拆分后的订单
-        total_filled = Decimal("0")
-        total_value = Decimal("0")
-        total_iterations = 0
-        start_time = time.time()
-
-        side = OrderSide.SELL if delta.delta > 0 else OrderSide.BUY
-        reduce_only = delta.delta < 0
-
-        for i, split_qty in enumerate(split_quantities):
-            if len(split_quantities) > 1:
-                logger.info(
-                    f"[Maker] {trading_pair} 执行第 {i+1}/{len(split_quantities)} 笔: {split_qty}"
-                )
-
-            result = await self._execute_maker_loop(
-                trading_pair=trading_pair,
-                side=side,
-                target_quantity=split_qty,
-                position_side=PositionSide.SHORT,
-                reduce_only=reduce_only,
-            )
-
-            total_filled += result.filled_quantity
-            total_value += result.filled_quantity * result.average_price
-            total_iterations += result.iterations
-
-            # 如果有失败，停止继续执行
-            if result.status == MakerExecutionStatus.FAILED:
-                logger.warning(
-                    f"[Maker] {trading_pair} 第 {i+1} 笔失败，停止后续执行"
-                )
-                break
-
-        # 汇总结果
-        elapsed = time.time() - start_time
-        fill_ratio = total_filled / rounded_qty if rounded_qty > 0 else Decimal("0")
-        avg_price = total_value / total_filled if total_filled > 0 else Decimal("0")
-
-        if fill_ratio >= Decimal(str(self.config.partial_fill_threshold)):
-            status = MakerExecutionStatus.SUCCESS
-        elif total_filled > 0:
-            status = MakerExecutionStatus.PARTIAL
-        else:
-            status = MakerExecutionStatus.FAILED
-
-        if len(split_quantities) > 1:
-            logger.info(
-                f"[Maker] {trading_pair} 拆单完成: "
-                f"成交 {total_filled}/{rounded_qty} ({float(fill_ratio):.1%}), "
-                f"均价 {avg_price}, 总耗时 {elapsed:.1f}s"
-            )
-
-        return MakerExecutionResult(
-            symbol=trading_pair,
-            status=status,
-            target_quantity=rounded_qty,
-            filled_quantity=total_filled,
-            average_price=avg_price,
-            iterations=total_iterations,
-            elapsed_seconds=elapsed,
-        )
-
-    async def execute_all(
-        self,
-        deltas: list,
-    ) -> list:
-        """
-        执行所有调仓
-
-        Args:
-            deltas: 仓位差异列表
-
-        Returns:
-            List[MakerExecutionResult]: 执行结果列表
-        """
-        if not deltas:
-            logger.info("[Maker] 无需调仓")
-            return []
-
-        logger.info(f"[Maker] 开始执行 {len(deltas)} 个调仓订单")
-
-        results = []
-        for delta in deltas:
-            result = await self.execute_delta(delta)
-            results.append(result)
-
-            # 记录结果
-            if result.status == MakerExecutionStatus.SUCCESS:
-                logger.info(f"✓ {result.symbol}: Maker 成交 {result.filled_quantity}")
-            elif result.status == MakerExecutionStatus.PARTIAL:
-                logger.warning(
-                    f"△ {result.symbol}: Maker 部分成交 "
-                    f"{result.filled_quantity}/{result.target_quantity}"
-                )
-            elif result.status == MakerExecutionStatus.SKIPPED:
-                logger.info(f"○ {result.symbol}: 跳过 - {result.error}")
+            accepted = await self._run_leg(leg)
+        except Exception as e:
+            # 状态不明时不再下单; 尽力撤掉可能还在的挂单, 由策略重新读取持仓后继续
+            interrupted = True
+            leg.error = str(e)
+            if isinstance(e, OrderStateUnknown):
+                logger.error(f"[Maker] {pair} 停止本轮: {e}")
             else:
-                logger.error(f"✗ {result.symbol}: 失败 - {result.error}")
+                logger.exception(f"[Maker] {pair} 执行异常, 停止本轮")
+            await cancel_own_open_orders(self.client, [pair])
 
-        # 汇总
-        success_count = sum(
-            1 for r in results if r.status == MakerExecutionStatus.SUCCESS
-        )
-        partial_count = sum(
-            1 for r in results if r.status == MakerExecutionStatus.PARTIAL
-        )
-        skipped_count = sum(
-            1 for r in results if r.status == MakerExecutionStatus.SKIPPED
-        )
-        failed_count = sum(
-            1 for r in results if r.status == MakerExecutionStatus.FAILED
-        )
+        enough = target * Decimal(str(self.config.partial_fill_threshold))
+        if interrupted:
+            status, error = MakerExecutionStatus.PARTIAL, leg.error
+        elif leg.filled >= enough or self._next_quantity(leg) == 0:
+            status, error = MakerExecutionStatus.SUCCESS, None
+        elif not accepted and leg.filled == 0:
+            status, error = MakerExecutionStatus.FAILED, leg.error
+        else:
+            status, error = MakerExecutionStatus.PARTIAL, leg.error
 
+        result = MakerExecutionResult(
+            symbol=pair,
+            status=status,
+            target_quantity=target,
+            filled_quantity=leg.filled,
+            average_price=leg.value / leg.filled if leg.filled > 0 else Decimal("0"),
+            iterations=leg.requotes,
+            elapsed_seconds=loop.time() - started,
+            error=error,
+            orders=leg.orders,
+        )
         logger.info(
-            f"[Maker] 执行完成: 成功={success_count}, 部分={partial_count}, "
-            f"跳过={skipped_count}, 失败={failed_count}"
+            f"[Maker] {pair} 执行完成 ({status.value}): 成交 {leg.filled}/{target}, 均价 {result.average_price:.4f}, "
+            f"耗时 {result.elapsed_seconds:.1f}s, 挂单 {len(leg.orders)} 张, 重挂 {leg.requotes} 次"
         )
-
-        return results
+        return result

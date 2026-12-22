@@ -15,6 +15,18 @@ from dataclasses import dataclass, field
 logger = logging.getLogger(__name__)
 
 _EVM_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def is_solana_address(value: str) -> bool:
+    """base58 解码后正好 32 字节 (私钥是 64 字节, 不会被当成地址)"""
+    if not 32 <= len(value) <= 44 or any(c not in _BASE58_ALPHABET for c in value):
+        return False
+    number = 0
+    for char in value:
+        number = number * 58 + _BASE58_ALPHABET.index(char)
+    leading_zeros = len(value) - len(value.lstrip("1"))
+    return leading_zeros + (number.bit_length() + 7) // 8 == 32
 
 
 def get_env(key: str, default: Any = None, cast_type: type = str) -> Any:
@@ -66,16 +78,16 @@ ACCOUNTS_FILE = None  # 由 load_config 动态确定
 class MakerOrderSettings:
     """Maker 订单配置"""
     enabled: bool = True                  # 是否启用 Maker 模式
-    order_timeout: float = 5.0            # 单次挂单超时 (秒)
+    order_timeout: float = 5.0            # 挂单落后于最优价多久后重挂 (秒)
     total_timeout: float = 600            # 总超时 (秒)
-    check_interval_ms: int = 200          # 订单状态检查间隔 (毫秒)
-    price_tolerance: float = 0.0002       # 盘口变化容忍度 (0.02%)
-    max_iterations: int = 120             # 最大重挂次数
+    check_interval_ms: int = 1000         # 查询挂单和盘口的间隔 (毫秒)
+    price_tolerance: float = 0.0002       # 落后最优价超过此比例立即重挂 (0.02%)
+    max_iterations: int = 120             # 连续多少次重挂都没有成交就停止
     # 拆单配置
     split_order_enabled: bool = True      # 是否启用拆单
-    split_order_threshold: float = 500.0  # 拆单阈值 (USD)
-    split_order_min_value: float = 100.0  # 单笔最小金额 (USD)
-    split_order_max_value: float = 300.0  # 单笔最大金额 (USD)
+    split_order_threshold: float = 1500.0  # 拆单阈值 (USD)
+    split_order_min_value: float = 300.0   # 单笔最小金额 (USD)
+    split_order_max_value: float = 800.0   # 单笔最大金额 (USD)
 
 
 @dataclass
@@ -93,7 +105,12 @@ class TradingConfig:
 
 @dataclass
 class AsterDexConfig:
-    """AsterDex 账户配置 - 支持 EVM 和 Solana 两种模式"""
+    """
+    AsterDex 账户配置
+
+    chain 表示签名方式, 不是主钱包所在的链: V3 一律用 EVM 格式的 API 钱包签名 (chain=evm),
+    主钱包 user_address 可以是 EVM 地址, 也可以是 Solana 地址。
+    """
     user_address: str
     # EVM 模式
     signer_address: Optional[str] = None
@@ -106,19 +123,24 @@ class AsterDexConfig:
 
     def validate_for_deployment(self, account_name: str) -> None:
         """
-        新版执行器只接受 EVM (AsterDex V3) 账户。
-        Solana/HMAC 代码路径保留但不再允许新部署; 错误信息不包含私钥。
+        新版执行器只接受 AsterDex V3 账户 (EVM 格式 API 钱包签名)。
+        Solana/HMAC (V1) 代码路径保留但不再允许新部署; 错误信息不包含私钥, 也不回显填错的值。
         """
         prefix = f"账户 {account_name}"
         if (self.chain or "").lower() != "evm":
             raise ValueError(
                 f"{prefix}: 新版执行器只支持 chain=evm (AsterDex V3)，收到 chain={self.chain}。"
-                f"请改用 EVM 主钱包 + API 钱包配置，或把该账户设为 enabled=false"
+                f"Solana 主钱包也填 chain=evm，并在 AsterDex 创建 API 钱包；或把该账户设为 enabled=false"
             )
-        for field_name in ("user_address", "signer_address"):
-            value = getattr(self, field_name) or ""
-            if not _EVM_ADDRESS.match(value):
-                raise ValueError(f"{prefix}: {field_name} 必须是 0x 开头的 40 位十六进制 EVM 地址")
+        user_address = self.user_address or ""
+        if not (_EVM_ADDRESS.match(user_address) or is_solana_address(user_address)):
+            raise ValueError(
+                f"{prefix}: user_address 必须是主钱包地址: 0x 开头的 40 位十六进制 EVM 地址，或 Solana 地址"
+            )
+        if not _EVM_ADDRESS.match(self.signer_address or ""):
+            raise ValueError(
+                f"{prefix}: signer_address 必须是 0x 开头的 40 位十六进制 API 钱包地址 (Solana 主钱包也一样)"
+            )
         if not self.private_key:
             raise ValueError(f"{prefix}: 缺少 private_key (API 钱包私钥，只写在服务器上)")
 

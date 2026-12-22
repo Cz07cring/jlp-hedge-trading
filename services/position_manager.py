@@ -6,13 +6,14 @@
 2. 获取目标对冲仓位 (从 Hedge API)
 3. 获取当前对冲仓位 (从 AsterDex 持仓)
 4. 计算仓位差异
+5. 目标异常时拒绝使用, 大幅变动先确认再交易
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Dict, Optional, List
+from typing import Any, Dict, Optional, List
 from decimal import Decimal
 from dataclasses import dataclass
 import httpx
@@ -71,6 +72,55 @@ class HedgeStatus:
     hedge_ratio: float  # 当前对冲比例
 
 
+class HedgeDataError(Exception):
+    """对冲 API 的响应不完整或互相矛盾: 不能据此交易"""
+
+
+class LargeChangeGuard:
+    """
+    大幅调仓确认
+
+    任一币种要变动超过当前空单的 MAX_CHANGE (含首次开仓) 时先不交易, 连续 CONFIRMATIONS 次
+    读数的目标都一致才放行。目标或持仓读数短暂出错会在确认期间恢复, 不会造成平仓再开回来的磨损。
+    """
+
+    MAX_CHANGE = Decimal("0.2")
+    CONFIRMATIONS = 3
+    TOLERANCE = Decimal("0.05")  # 各次目标与首次读数的最大相差比例
+
+    def __init__(self):
+        self._baseline: Dict[str, Decimal] = {}
+        self.readings = 0
+
+    def pending(self, planned: Dict[str, PositionDelta], targets: Dict[str, TargetHedgePosition]) -> List[str]:
+        """
+        记录一次读数
+
+        Args:
+            planned: 本轮打算执行的调仓
+            targets: 本轮全部目标仓位
+
+        Returns:
+            List[str]: 仍在等待确认的币种; 空列表表示可以交易
+        """
+        large = [s for s, d in planned.items() if abs(d.delta) > d.current * self.MAX_CHANGE]
+        if not large:
+            self._baseline = {}
+            self.readings = 0
+            return []
+
+        amounts = {s: t.amount for s, t in targets.items()}
+        stable = amounts.keys() == self._baseline.keys() and all(
+            abs(amount - self._baseline[s]) <= self._baseline[s] * self.TOLERANCE for s, amount in amounts.items()
+        )
+        if stable:
+            self.readings += 1
+        else:
+            self._baseline = amounts
+            self.readings = 1
+        return large if self.readings < self.CONFIRMATIONS else []
+
+
 class PositionManager:
     """仓位管理器"""
 
@@ -83,6 +133,9 @@ class PositionManager:
         "ETH": "ETHUSDT",
         "BTC": "BTCUSDT",
     }
+
+    # 目标总值上限 (相对 JLP 价值): JLP 池里的波动资产不会超过池子本身, 留出计算误差
+    MAX_TARGET_TO_JLP_VALUE = Decimal("1.5")
 
     # 重试配置
     MAX_RETRIES = 3
@@ -135,6 +188,54 @@ class PositionManager:
         logger.warning(f"未找到 {self.JLP_ASSET_NAME} 余额")
         return Decimal("0")
 
+    def _parse_targets(self, data: Any, jlp_amount: Decimal) -> HedgeApiResult:
+        """
+        解析并校验对冲 API 响应
+
+        Raises:
+            HedgeDataError: 缺币种、目标或价格不是正数、与 JLP 价值对不上
+        """
+        if not isinstance(data, dict) or not data.get("success"):
+            error = (data.get("error") if isinstance(data, dict) else None) or {}
+            raise HedgeDataError(f"Hedge API 错误: {error.get('message', '未知错误')}")
+
+        def positive(value: Any, name: str) -> Decimal:
+            try:
+                number = Decimal(str(value))
+            except ArithmeticError:
+                number = Decimal("NaN")
+            if not number.is_finite() or number <= 0:
+                raise HedgeDataError(f"对冲 API 的{name}无效: {value}")
+            return number
+
+        hedge_data = data.get("data") or {}
+        rows = hedge_data.get("hedge_positions") or {}
+        positions = {}
+        for symbol in self.SYMBOL_MAPPING:
+            row = rows.get(symbol)
+            if not row:
+                raise HedgeDataError(f"对冲 API 没有返回 {symbol} 目标")
+            amount = positive(row.get("amount"), f" {symbol} 目标数量")
+            price = positive(row.get("price"), f" {symbol} 价格")
+            positions[symbol] = TargetHedgePosition(
+                symbol=symbol,
+                amount=amount,
+                value_usd=amount * price,
+                price=price,
+                weight=row.get("weight", 0),
+            )
+
+        jlp_price = positive((hedge_data.get("jlp_stats") or {}).get("virtual_price"), " JLP 价格")
+        jlp_value = positive(hedge_data.get("input_jlp_value_usd"), " JLP 价值")
+        expected = jlp_amount * jlp_price
+        if abs(jlp_value - expected) > expected * Decimal("0.01"):
+            raise HedgeDataError(f"对冲 API 的 JLP 价值 {jlp_value:.2f} 与数量乘价格 {expected:.2f} 对不上")
+        total = sum(p.value_usd for p in positions.values())
+        if total > jlp_value * self.MAX_TARGET_TO_JLP_VALUE:
+            raise HedgeDataError(f"对冲目标总值 {total:.2f} 超过 JLP 价值 {jlp_value:.2f} 的合理范围")
+
+        return HedgeApiResult(positions=positions, jlp_price=jlp_price, jlp_value_usd=jlp_value)
+
     async def get_target_positions(self, jlp_amount: Decimal) -> HedgeApiResult:
         """
         获取目标对冲仓位 (从 Hedge API，带重试机制)
@@ -170,37 +271,11 @@ class PositionManager:
                         headers=headers,
                     )
                     response.raise_for_status()
-                    data = response.json()
+                    result = self._parse_targets(response.json(), jlp_amount)
 
-                if not data.get("success"):
-                    error = data.get("error", {})
-                    raise Exception(f"Hedge API 错误: {error.get('message', '未知错误')}")
-
-                hedge_data = data.get("data", {})
-                positions_data = hedge_data.get("hedge_positions", {})
-                jlp_stats = hedge_data.get("jlp_stats", {})
-
-                # 解析目标仓位
-                positions = {}
-                for symbol, pos in positions_data.items():
-                    positions[symbol] = TargetHedgePosition(
-                        symbol=symbol,
-                        amount=Decimal(str(pos["amount"])),
-                        value_usd=Decimal(str(pos["value_usd"])),
-                        price=Decimal(str(pos["price"])),
-                        weight=pos["weight"],
-                    )
-
-                # 直接从 API 获取 JLP 价格
-                jlp_price = Decimal(str(jlp_stats.get("virtual_price", 0)))
-                jlp_value_usd = Decimal(str(hedge_data.get("input_jlp_value_usd", 0)))
-
-                logger.info(f"目标对冲仓位: {list(positions.keys())}")
-                return HedgeApiResult(
-                    positions=positions,
-                    jlp_price=jlp_price,
-                    jlp_value_usd=jlp_value_usd,
-                )
+                targets = ", ".join(f"{s}={p.amount:.4f}" for s, p in result.positions.items())
+                logger.info(f"目标对冲仓位: {targets}")
+                return result
 
             except Exception as e:
                 last_error = e
@@ -220,8 +295,11 @@ class PositionManager:
 
         Returns:
             Dict[str, Position]: 当前持仓 {symbol: position}
+
+        Raises:
+            AsterDexError: 接口没有返回全部对冲交易对 (缺行不能当成没有仓位)
         """
-        positions = await self.client.get_positions()
+        positions = await self.client.get_positions(required_symbols=tuple(self.SYMBOL_MAPPING.values()))
 
         # 只保留我们关心的交易对的空单 (双向持仓下同一交易对可能同时有多单和空单)
         result = {}
@@ -316,11 +394,9 @@ class PositionManager:
             if not target:
                 continue
 
-            # 目标为 0 但仍有空单: 全部平掉 (不受偏差阈值和最小调仓量限制)
+            # 有 JLP 就不会有为 0 的目标, 出现即是数据异常, 不能据此平仓
             if target.amount <= 0:
-                if delta.current > 0:
-                    significant[symbol] = delta
-                    logger.info(f"{symbol}: 目标为 0, 平掉剩余空单 {delta.current}")
+                logger.error(f"{symbol}: 目标为 {target.amount}, 数据异常, 本轮不处理")
                 continue
 
             # 计算偏差比例

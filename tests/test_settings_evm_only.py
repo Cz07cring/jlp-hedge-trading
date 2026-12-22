@@ -10,6 +10,7 @@ from config.settings import AccountConfig, load_config
 
 USER = "0x" + "11" * 20
 SIGNER = "0x" + "22" * 20
+SOLANA_USER = "So11111111111111111111111111111111111111112"  # wrapped SOL mint, 公开地址
 
 
 def account(asterdex, enabled=True, name="acc"):
@@ -32,6 +33,21 @@ class EvmOnlyAccountTests(unittest.TestCase):
         del data["chain"]
         acc = AccountConfig.from_dict(account(data))
         self.assertEqual(acc.asterdex.chain, "evm")
+
+    def test_solana_main_wallet_with_evm_api_wallet_loads_unchanged(self):
+        acc = AccountConfig.from_dict(account(evm(user_address=SOLANA_USER)))
+        self.assertEqual(acc.asterdex.user_address, SOLANA_USER)
+
+    def test_solana_address_is_not_accepted_as_api_wallet(self):
+        with self.assertRaises(ValueError) as ctx:
+            AccountConfig.from_dict(account(evm(signer_address=SOLANA_USER)))
+        self.assertIn("signer_address", str(ctx.exception))
+
+    def test_solana_private_key_in_user_address_is_rejected_without_echo(self):
+        secret = "5" * 88  # Solana 私钥是 87-88 位 base58
+        with self.assertRaises(ValueError) as ctx:
+            AccountConfig.from_dict(account(evm(user_address=secret)))
+        self.assertNotIn(secret, str(ctx.exception))
 
     def test_enabled_solana_account_is_rejected(self):
         legacy = {"chain": "solana", "user_address": "SoLanaAddr", "api_key": "k", "api_secret": "s"}

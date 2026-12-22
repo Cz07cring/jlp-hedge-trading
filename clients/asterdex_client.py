@@ -6,7 +6,7 @@ AsterDex 永续合约 API 客户端
 
 import logging
 import asyncio
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Iterable
 from decimal import Decimal
 from dataclasses import dataclass
 from enum import Enum
@@ -84,8 +84,12 @@ class OrderResult:
     quantity: Optional[Decimal] = None
     price: Optional[Decimal] = None
     filled_quantity: Optional[Decimal] = None
+    average_price: Optional[Decimal] = None
     status: Optional[str] = None
     error: Optional[str] = None
+    error_code: Optional[int] = None
+    # 请求可能已到达交易所: 必须按 client_order_id 查清楚, 不能直接重下
+    outcome_unknown: bool = False
 
 
 @dataclass
@@ -99,6 +103,15 @@ class FundingRate:
 
 # 2026-09-01 起 V3 账户/交易接口要求主钱包先完成入金, 未入金返回此错误码
 DEPOSIT_REQUIRED_CODE = -5050
+
+ORDER_NOT_FOUND_CODE = -2013  # 查询不存在的订单
+MIN_NOTIONAL_CODE = -4164  # 开仓单金额低于交易所下限
+
+# 交易所返回这些错误码时, 请求是否执行未知
+_UNKNOWN_OUTCOME_CODES = (-1000, -1006, -1007)
+
+# 建立连接阶段失败: 请求肯定没有到达交易所, 下单也可以安全重试
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
 
 
 def _api_error_message(code: Any, msg: str) -> str:
@@ -115,6 +128,10 @@ class AsterDexError(Exception):
         self.message = message
         self.code = code
         super().__init__(self.message)
+
+
+class OrderOutcomeUnknown(AsterDexError):
+    """下单请求已发出但没有拿到明确结果: 订单可能已经在交易所"""
 
 
 class AsterDexClient:
@@ -159,6 +176,10 @@ class AsterDexClient:
         # 账户持仓模式 (True=双向, False=单向), 第一次 v3 下单前向交易所查询后缓存
         self._dual_side_position: Optional[bool] = None
 
+        # 复用连接: 每次请求重新握手会让撤单重挂慢 3 倍左右
+        self._http: Optional[httpx.AsyncClient] = None
+        self._http_loop: Optional[asyncio.AbstractEventLoop] = None
+
         # 初始化签名器
         self.signer = AsterDexSigner(
             user_address=user_address,
@@ -171,6 +192,20 @@ class AsterDexClient:
 
         logger.info(f"AsterDex 客户端初始化: base_url={base_url}, chain={chain}, api={self.api_version}, mode={self.signer.mode}")
 
+    def _http_client(self) -> httpx.AsyncClient:
+        """当前事件循环的共享 HTTP 客户端 (连接不能跨事件循环使用)"""
+        loop = asyncio.get_running_loop()
+        if self._http is None or self._http_loop is not loop:
+            self._http = httpx.AsyncClient(timeout=self.timeout)
+            self._http_loop = loop
+        return self._http
+
+    async def aclose(self):
+        """关闭 HTTP 连接"""
+        client, self._http = self._http, None
+        if client is not None:
+            await client.aclose()
+
     async def _request(
         self,
         method: str,
@@ -180,6 +215,9 @@ class AsterDexClient:
     ) -> Dict[str, Any]:
         """
         发送 HTTP 请求
+
+        下单 (POST /order) 只在连接没有建立时重试。请求发出后超时、5xx 或应答无法解析时
+        订单可能已经落单, 抛 OrderOutcomeUnknown 由调用方核对, 避免重复下单。
 
         Args:
             method: HTTP 方法 (GET, POST, DELETE)
@@ -195,6 +233,7 @@ class AsterDexClient:
 
         # 获取签名器提供的请求头 (HMAC 模式需要 X-MBX-APIKEY)
         base_headers = self.signer.get_headers()
+        places_order = method == "POST" and endpoint.endswith("/order")
 
         last_error: Optional[Exception] = None
 
@@ -208,62 +247,65 @@ class AsterDexClient:
                 else:
                     params = self.signer.sign_simple(request_params) if signed else dict(request_params)
 
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
-                    if raw_query is not None:
-                        # v3 的签名覆盖原始查询串，必须原样发送，不能再经 params/data 二次编码
-                        form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
-                        form_headers.update(base_headers)
-                        if method == "GET":
-                            response = await client.get(f"{url}?{raw_query}", headers=base_headers)
-                        elif method == "POST":
-                            response = await client.post(url, content=raw_query, headers=form_headers)
-                        elif method == "DELETE":
-                            response = await client.delete(f"{url}?{raw_query}", headers=base_headers)
-                        else:
-                            raise ValueError(f"不支持的 HTTP 方法: {method}")
-                    elif method == "GET":
-                        response = await client.get(url, params=params, headers=base_headers)
+                client = self._http_client()
+                if raw_query is not None:
+                    # v3 的签名覆盖原始查询串，必须原样发送，不能再经 params/data 二次编码
+                    form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                    form_headers.update(base_headers)
+                    if method == "GET":
+                        response = await client.get(f"{url}?{raw_query}", headers=base_headers)
                     elif method == "POST":
-                        # AsterDex 要求 POST 使用 form-urlencoded 格式
-                        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-                        headers.update(base_headers)
-                        response = await client.post(url, data=params, headers=headers)
+                        response = await client.post(url, content=raw_query, headers=form_headers)
                     elif method == "DELETE":
-                        response = await client.delete(url, params=params, headers=base_headers)
+                        response = await client.delete(f"{url}?{raw_query}", headers=base_headers)
                     else:
                         raise ValueError(f"不支持的 HTTP 方法: {method}")
+                elif method == "GET":
+                    response = await client.get(url, params=params, headers=base_headers)
+                elif method == "POST":
+                    # AsterDex 要求 POST 使用 form-urlencoded 格式
+                    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                    headers.update(base_headers)
+                    response = await client.post(url, data=params, headers=headers)
+                elif method == "DELETE":
+                    response = await client.delete(url, params=params, headers=base_headers)
+                else:
+                    raise ValueError(f"不支持的 HTTP 方法: {method}")
 
-                    # 检查响应状态
-                    if response.status_code == 429:
-                        raise AsterDexError("请求频率超限", code=429)
-                    elif response.status_code == 418:
-                        raise AsterDexError("IP 被临时封禁", code=418)
-                    elif response.status_code >= 400:
-                        # 非 JSON 错误页 (如网关 404 HTML) 不能让 json() 的 ValueError 漏到通用重试分支
-                        try:
-                            error_data = response.json() if response.text else {}
-                        except ValueError:
-                            raise AsterDexError(
-                                f"HTTP {response.status_code} {method} {endpoint}: 非 JSON 响应",
-                                code=response.status_code,
-                            )
-                        error_code = error_data.get("code", response.status_code)
-                        raise AsterDexError(
-                            _api_error_message(error_code, error_data.get("msg", f"HTTP {response.status_code}")),
-                            code=error_code
+                # 检查响应状态
+                if response.status_code == 429:
+                    raise AsterDexError("请求频率超限", code=429)
+                elif response.status_code == 418:
+                    raise AsterDexError("IP 被临时封禁", code=418)
+                elif response.status_code >= 400:
+                    # 非 JSON 错误页 (如网关 404 HTML) 不能让 json() 的 ValueError 漏到通用重试分支
+                    try:
+                        error_data = response.json() if response.text else {}
+                    except ValueError:
+                        error_type = OrderOutcomeUnknown if places_order and response.status_code >= 500 else AsterDexError
+                        raise error_type(
+                            f"HTTP {response.status_code} {method} {endpoint}: 非 JSON 响应",
+                            code=response.status_code,
                         )
+                    error_code = error_data.get("code", response.status_code)
+                    message = _api_error_message(error_code, error_data.get("msg", f"HTTP {response.status_code}"))
+                    if places_order and (response.status_code >= 500 or error_code in _UNKNOWN_OUTCOME_CODES):
+                        raise OrderOutcomeUnknown(message, code=error_code)
+                    raise AsterDexError(message, code=error_code)
 
-                    data = response.json()
-                    logger.debug(f"API 响应: {endpoint} -> {data}")
-                    return data
+                data = response.json()
+                logger.debug(f"API 响应: {endpoint} -> {data}")
+                return data
+
+            except _NOT_SENT_ERRORS as e:
+                last_error = AsterDexError(f"连接失败: {e}")
+                logger.warning(f"连接失败 (尝试 {attempt}/{self.max_retries})")
 
             except httpx.TimeoutException:
                 last_error = AsterDexError(f"请求超时 ({self.timeout}s)")
                 logger.warning(f"请求超时 (尝试 {attempt}/{self.max_retries})")
-
-            except httpx.ConnectError as e:
-                last_error = AsterDexError(f"连接失败: {e}")
-                logger.warning(f"连接失败 (尝试 {attempt}/{self.max_retries})")
+                if places_order:
+                    raise OrderOutcomeUnknown(last_error.message)
 
             except AsterDexError:
                 raise
@@ -271,6 +313,8 @@ class AsterDexClient:
             except Exception as e:
                 last_error = AsterDexError(f"未知错误: {e}")
                 logger.error(f"未知错误 (尝试 {attempt}/{self.max_retries}): {e}")
+                if places_order:
+                    raise OrderOutcomeUnknown(last_error.message)
 
             # 重试等待
             if attempt < self.max_retries:
@@ -357,6 +401,17 @@ class AsterDexClient:
             signed=False
         )
 
+    async def get_book_ticker(self, symbol: str) -> Dict[str, Any]:
+        """
+        获取最优买卖价 (bidPrice / askPrice)
+        """
+        return await self._request(
+            "GET",
+            f"/fapi/{self.api_version}/ticker/bookTicker",
+            {"symbol": symbol},
+            signed=False
+        )
+
     # ==================== 账户接口 ====================
 
     async def get_balance(self) -> List[Balance]:
@@ -396,21 +451,37 @@ class AsterDexClient:
         """
         return await self._request("GET", f"/fapi/{self.api_version}/account", {})
 
-    async def get_positions(self, symbol: Optional[str] = None) -> List[Position]:
+    async def get_positions(
+        self,
+        symbol: Optional[str] = None,
+        required_symbols: Iterable[str] = (),
+    ) -> List[Position]:
         """
         获取持仓信息
 
         Args:
             symbol: 交易对 (可选，不传则返回所有持仓)
+            required_symbols: 响应里必须出现的交易对。接口对没有持仓的交易对也返回一行 0,
+                缺行说明数据不完整, 不能当成没有持仓
 
         Returns:
             List[Position]: 持仓列表
+
+        Raises:
+            AsterDexError: 请求失败, 或补查后仍缺少 required_symbols
         """
         params = {}
         if symbol:
             params["symbol"] = symbol
 
         data = await self._request("GET", f"/fapi/{self.api_version}/positionRisk", params)
+        returned = {item["symbol"] for item in data}
+        for missing in [s for s in required_symbols if s not in returned]:
+            logger.warning(f"持仓接口没有返回 {missing}, 单独补查")
+            rows = await self._request("GET", f"/fapi/{self.api_version}/positionRisk", {"symbol": missing})
+            if not any(item["symbol"] == missing for item in rows):
+                raise AsterDexError(f"持仓数据不完整: 接口没有返回 {missing}")
+            data = data + rows
 
         positions = []
         for item in data:
@@ -462,6 +533,7 @@ class AsterDexClient:
         time_in_force: TimeInForce = TimeInForce.GTC,
         reduce_only: bool = False,
         client_order_id: Optional[str] = None,
+        peg_price_type: Optional[str] = None,
     ) -> OrderResult:
         """
         下单
@@ -476,6 +548,7 @@ class AsterDexClient:
             time_in_force: 有效期类型
             reduce_only: 是否只减仓
             client_order_id: 客户端订单ID
+            peg_price_type: 由撮合端定价 (QUEUE_1 = 己方最优价), 此时 price 传 0
 
         Returns:
             OrderResult: 下单结果
@@ -513,6 +586,8 @@ class AsterDexClient:
                 return OrderResult(success=False, error="限价单必须指定价格")
             params["price"] = str(price)
             params["timeInForce"] = time_in_force.value
+            if peg_price_type:
+                params["pegPriceType"] = peg_price_type
 
         if client_order_id:
             params["newClientOrderId"] = client_order_id
@@ -540,6 +615,7 @@ class AsterDexClient:
                 quantity=orig_qty,
                 price=Decimal(str(data.get("price", "0"))),
                 filled_quantity=exec_qty,
+                average_price=Decimal(str(data.get("avgPrice") or "0")),
                 status=data.get("status"),
             )
 
@@ -547,8 +623,15 @@ class AsterDexClient:
             if e.code == -4061:
                 # 持仓方向与账户设置不符: 模式可能在运行中被改过, 下次下单重新查询
                 self._dual_side_position = None
-            logger.error(f"下单失败: {e.message}")
-            return OrderResult(success=False, error=e.message)
+            unknown = isinstance(e, OrderOutcomeUnknown)
+            logger.error(f"{'下单结果未知' if unknown else '下单失败'}: {e.message}")
+            return OrderResult(
+                success=False,
+                client_order_id=client_order_id,
+                error=e.message,
+                error_code=e.code,
+                outcome_unknown=unknown,
+            )
 
     async def get_dual_side_position(self) -> bool:
         """
@@ -570,7 +653,7 @@ class AsterDexClient:
         symbol: str,
         order_id: Optional[str] = None,
         client_order_id: Optional[str] = None,
-    ) -> bool:
+    ) -> Optional[Dict[str, Any]]:
         """
         撤销订单
 
@@ -580,7 +663,7 @@ class AsterDexClient:
             client_order_id: 客户端订单ID
 
         Returns:
-            bool: 是否成功
+            撤单回执 (含最终状态和已成交数量); 撤单失败返回 None
         """
         params = {"symbol": symbol}
 
@@ -592,11 +675,10 @@ class AsterDexClient:
             raise ValueError("必须指定 order_id 或 client_order_id")
 
         try:
-            await self._request("DELETE", f"/fapi/{self.api_version}/order", params)
-            return True
+            return await self._request("DELETE", f"/fapi/{self.api_version}/order", params)
         except AsterDexError as e:
-            logger.error(f"撤单失败: {e.message}")
-            return False
+            logger.warning(f"撤单失败: {e.message}")
+            return None
 
     async def get_order(
         self,

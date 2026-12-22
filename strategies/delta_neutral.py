@@ -2,9 +2,9 @@
 Delta-Neutral 对冲策略
 
 核心逻辑:
-1. 获取 JLP 余额
-2. 计算目标对冲仓位
-3. 对比当前仓位
+1. 撤销上一轮残留的挂单
+2. 获取 JLP 余额, 计算目标对冲仓位, 对比当前仓位
+3. 大幅变动先确认 (防止异常读数造成平仓再开回)
 4. 执行调仓
 5. 风险监控
 6. 数据上报（云端模式）
@@ -12,13 +12,13 @@ Delta-Neutral 对冲策略
 
 import logging
 import asyncio
-from typing import Optional, TYPE_CHECKING
+from typing import Dict, Iterable, List, Optional, TYPE_CHECKING
 from datetime import datetime
 from decimal import Decimal
 
 from clients.asterdex_client import AsterDexClient
-from services.position_manager import PositionManager
-from services.order_executor import OrderExecutor, ExecutionStatus
+from services.position_manager import HedgeStatus, LargeChangeGuard, PositionDelta, PositionManager
+from services.order_executor import ExecutionResult, ExecutionStatus, OrderExecutor
 from services.maker_order_config import MakerOrderConfig
 from services.maker_order_executor import cancel_own_open_orders
 from services.risk_monitor import RiskMonitor, AlertLevel
@@ -30,6 +30,21 @@ if TYPE_CHECKING:
     from cloud.data_reporter import DataReporter
 
 logger = logging.getLogger(__name__)
+
+HEDGE_PAIRS = ["SOLUSDT", "ETHUSDT", "BTCUSDT"]
+
+# 等待大幅变动确认, 或上一轮没有做完时, 多少秒后复查
+RECHECK_DELAY = 60
+
+# 交易所订单状态 -> SaaS 订单状态
+REPORTED_ORDER_STATUS = {
+    "NEW": "pending",
+    "PARTIALLY_FILLED": "partial",
+    "FILLED": "filled",
+    "CANCELED": "canceled",
+    "EXPIRED": "canceled",
+    "EXPIRED_IN_MATCH": "canceled",
+}
 
 
 class DeltaNeutralStrategy:
@@ -97,10 +112,10 @@ class DeltaNeutralStrategy:
                 price_tolerance=maker_settings.price_tolerance,
                 max_iterations=maker_settings.max_iterations,
                 # 拆单配置
-                split_order_enabled=getattr(maker_settings, 'split_order_enabled', True),
-                split_order_threshold=getattr(maker_settings, 'split_order_threshold', 500.0),
-                split_order_min_value=getattr(maker_settings, 'split_order_min_value', 100.0),
-                split_order_max_value=getattr(maker_settings, 'split_order_max_value', 300.0),
+                split_order_enabled=maker_settings.split_order_enabled,
+                split_order_threshold=maker_settings.split_order_threshold,
+                split_order_min_value=maker_settings.split_order_min_value,
+                split_order_max_value=maker_settings.split_order_max_value,
             )
             self.order_executor = OrderExecutor(
                 asterdex_client=self.client,
@@ -132,6 +147,11 @@ class DeltaNeutralStrategy:
         self.is_running = False
         self.last_rebalance_time: Optional[datetime] = None
         self.rebalance_count = 0
+        self.change_guard = LargeChangeGuard()
+        self._recheck_soon = False
+        # 同一次异常只告警一次, 恢复后重置
+        self._hold_alerted = False
+        self._jlp_missing_alerted = False
 
         logger.info(f"策略初始化完成: {self.account_name}")
 
@@ -142,7 +162,7 @@ class DeltaNeutralStrategy:
         leverage = self.account_config.trading.leverage
 
         # 设置杠杆
-        for symbol in ["SOLUSDT", "ETHUSDT", "BTCUSDT"]:
+        for symbol in HEDGE_PAIRS:
             try:
                 await self.client.set_leverage(symbol, leverage)
                 logger.info(f"设置 {symbol} 杠杆为 {leverage}x")
@@ -170,9 +190,9 @@ class DeltaNeutralStrategy:
                 try:
                     api_result = await self.position_manager.get_target_positions(jlp_amount)
                     logger.info(f"Hedge API 返回: JLP价格=${api_result.jlp_price:.4f}, JLP价值=${api_result.jlp_value_usd:.2f}")
-                    if api_result.jlp_price > 0:
-                        # 获取真正的账户净值（JLP价值 + USDT余额 + 空单未实现盈亏）
-                        total_equity = await self.risk_monitor.get_account_equity()
+                    # 获取真正的账户净值（JLP价值 + USDT余额 + 空单未实现盈亏）
+                    total_equity = await self.risk_monitor.get_account_equity()
+                    if total_equity > 0:
                         unrealized_pnl = float(total_equity) - float(api_result.jlp_value_usd)
                         
                         self.data_reporter.update_equity(
@@ -187,7 +207,7 @@ class DeltaNeutralStrategy:
                         )
                         logger.info(f"初始净值数据已设置: JLP=${api_result.jlp_value_usd:.2f}, 总净值=${total_equity:.2f}")
                     else:
-                        logger.warning(f"JLP 价格为 0，跳过初始上报")
+                        logger.warning("账户净值未取到，跳过初始上报")
                 except Exception as e:
                     logger.warning(f"获取初始价格失败: {e}")
             else:
@@ -203,14 +223,17 @@ class DeltaNeutralStrategy:
             bool: 是否执行成功
         """
         logger.info(f"[{self.account_name}] 开始调仓检查...")
+        self._recheck_soon = False
 
         try:
-            # 1. 获取对冲状态
+            # 1. 先撤干净自己的挂单再读持仓: 残留挂单随时可能成交, 会让这一轮重复下单
+            await cancel_own_open_orders(self.client, HEDGE_PAIRS, strict=True)
             status = await self.position_manager.get_hedge_status()
 
             if status.jlp_amount <= 0:
-                logger.warning("JLP 余额为 0，跳过调仓")
+                self._handle_missing_jlp(status)
                 return True
+            self._jlp_missing_alerted = False
 
             logger.info(
                 f"JLP: {status.jlp_amount:.4f} (${status.jlp_value_usd:.2f}), "
@@ -218,68 +241,35 @@ class DeltaNeutralStrategy:
             )
 
             # 2. 过滤需要调仓的差异
-            significant_deltas = self.position_manager.filter_significant_deltas(
+            planned = self.position_manager.filter_significant_deltas(
                 status.deltas,
                 status.target_positions,
             )
 
             # License 运行中失效: 只允许减仓, 不再开新仓
-            significant_deltas = self._apply_license_gate(significant_deltas)
+            planned = self._apply_license_gate(planned)
 
             # 3. 执行调仓
-            if significant_deltas:
-                logger.info(f"需要调仓 {len(significant_deltas)} 个品种")
-
-                results = await self.order_executor.execute_all(
-                    list(significant_deltas.values())
-                )
-
-                # 统计失败数量
-                failed_count = sum(1 for r in results if r.status == ExecutionStatus.FAILED)
-
-                if failed_count > 0:
-                    logger.warning(f"有 {failed_count} 个订单执行失败")
-
+            shorts = {symbol: delta.current for symbol, delta in status.deltas.items()}
+            held = self._hold_large_changes(planned, status)
+            if held:
+                self._recheck_soon = True
+            elif planned:
+                logger.info(f"需要调仓 {len(planned)} 个品种")
+                deltas = list(planned.values())
+                results = await self.order_executor.execute_all(deltas)
+                for delta, result in zip(deltas, results):
+                    shorts[delta.symbol] = self._short_after(delta, result)
                 self.rebalance_count += 1
-                
-                # 上报调仓和订单数据到云端
-                if self.data_reporter:
-                    for delta in significant_deltas.values():
-                        self.data_reporter.add_rebalance(
-                            symbol=f"{delta.symbol}USDT",
-                            side="sell" if delta.delta < 0 else "buy",
-                            amount=abs(float(delta.delta)),
-                            status="success" if failed_count == 0 else "partial",
-                            before_position=float(delta.current) if hasattr(delta, 'current') else None,
-                            after_position=float(delta.target) if hasattr(delta, 'target') else None,
-                            reason="rebalance",
-                        )
-                    
-                    # 上报订单数据
-                    for result in results:
-                        if hasattr(result, 'order_id') and result.order_id:
-                            self.data_reporter.add_order(
-                                order_id=result.order_id,
-                                symbol=f"{result.symbol}USDT" if hasattr(result, 'symbol') else "UNKNOWN",
-                                side=result.side if hasattr(result, 'side') else "unknown",
-                                order_type="maker" if self.order_executor.use_maker_order else "market",
-                                amount=float(result.quantity) if hasattr(result, 'quantity') else 0,
-                                status="filled" if result.status == ExecutionStatus.SUCCESS else "failed",
-                                filled_amount=float(result.filled_quantity) if hasattr(result, 'filled_quantity') else None,
-                                avg_price=float(result.avg_price) if hasattr(result, 'avg_price') else None,
-                                error_message=result.error if hasattr(result, 'error') else None,
-                            )
+                self._recheck_soon = any(r.status == ExecutionStatus.PARTIAL for r in results)
+                self._report_executions(deltas, results)
             else:
                 logger.info("仓位偏差在阈值内，无需调仓")
 
-            # 4. 风险检查
-            position_deviation = 0.0
-            if status.total_target_value > 0:
-                position_deviation = abs(
-                    1 - float(status.total_current_value / status.total_target_value)
-                )
-
-            risk_metrics = await self.risk_monitor.check_all(position_deviation)
+            # 4. 风险检查 (用成交后的仓位; 等待确认期间目标本身存疑, 不报仓位偏差)
+            hedged_value = sum(shorts[s] * target.price for s, target in status.target_positions.items())
+            hedge_ratio = float(hedged_value / status.total_target_value)
+            risk_metrics = await self.risk_monitor.check_all(0.0 if held else abs(1 - hedge_ratio))
 
             # 处理告警（上报到云端）
             if risk_metrics.alerts:
@@ -305,6 +295,9 @@ class DeltaNeutralStrategy:
             if self.data_reporter:
                 # 获取真正的账户净值（JLP价值 + USDT余额 + 空单未实现盈亏）
                 total_equity = await self.risk_monitor.get_account_equity()
+                if total_equity <= 0:
+                    logger.warning("账户净值未取到，本轮不上报净值")
+                    return True
                 # 计算未实现盈亏 = 总净值 - JLP价值
                 unrealized_pnl = float(total_equity) - float(status.jlp_value_usd)
                 
@@ -314,16 +307,16 @@ class DeltaNeutralStrategy:
                     jlp_value_usd=float(status.jlp_value_usd),
                     total_equity_usd=float(total_equity),  # 真正的总净值
                     unrealized_pnl=unrealized_pnl,  # 空单盈亏 + USDT余额
-                    margin_ratio=float(risk_metrics.margin_ratio) if risk_metrics else 0,
-                    hedge_ratio=float(status.hedge_ratio),
+                    margin_ratio=float(risk_metrics.margin_ratio),
+                    hedge_ratio=hedge_ratio,
                     positions={
-                        delta.symbol: {
-                            "target": float(delta.target) if hasattr(delta, 'target') else 0,
-                            "current": float(delta.current) if hasattr(delta, 'current') else 0,
-                            "delta": float(delta.delta),
+                        symbol: {
+                            "target": float(target.amount),
+                            "current": float(shorts[symbol]),
+                            "delta": float(target.amount - shorts[symbol]),
                         }
-                        for delta in status.deltas.values()
-                    } if status.deltas else {},
+                        for symbol, target in status.target_positions.items()
+                    },
                 )
             
             return True
@@ -356,7 +349,94 @@ class DeltaNeutralStrategy:
                 logger.exception(f"[{self.account_name}] 循环执行异常: {e}")
 
             # 等待下一次
-            await asyncio.sleep(interval)
+            await asyncio.sleep(min(RECHECK_DELAY, interval) if self._recheck_soon else interval)
+
+    def _handle_missing_jlp(self, status: HedgeStatus) -> None:
+        """JLP 余额为 0: 不动仓位 (可能只是读数异常); 还有空单时告警一次, 由人判断"""
+        logger.warning("JLP 余额为 0，跳过调仓")
+        if not status.current_positions or self._jlp_missing_alerted:
+            return
+        self._jlp_missing_alerted = True
+        shorts = ", ".join(f"{s} {abs(p.quantity)}" for s, p in status.current_positions.items())
+        message = f"JLP 余额为 0, 但仍有空单: {shorts}。执行器不会自动平仓, 请确认 JLP 是否已转出, 并自行处理空单"
+        logger.error(f"[{self.account_name}] {message}")
+        if self.data_reporter:
+            self.data_reporter.add_alert(
+                alert_type="jlp_missing",
+                level="critical",
+                title=f"JLP 余额为 0 - {self.account_name}",
+                message=message,
+            )
+
+    def _hold_large_changes(self, planned: Dict[str, PositionDelta], status: HedgeStatus) -> bool:
+        """
+        大幅变动确认期间返回 True, 本轮不交易。已有仓位时告警一次; 首次开仓属于正常流程, 只写日志
+        """
+        guard = self.change_guard
+        pending = guard.pending(planned, status.target_positions)
+        if not pending:
+            if guard.readings == 0:
+                self._hold_alerted = False
+            return False
+
+        changes = ", ".join(f"{s} {planned[s].current} -> {planned[s].target:.4f}" for s in pending)
+        logger.warning(
+            f"[{self.account_name}] 仓位变动超过 {guard.MAX_CHANGE:.0%}, 等待确认 "
+            f"({guard.readings}/{guard.CONFIRMATIONS}): {changes}"
+        )
+        if self.data_reporter and not self._hold_alerted and status.current_positions:
+            self._hold_alerted = True
+            self.data_reporter.add_alert(
+                alert_type="rebalance_hold",
+                level="warning",
+                title=f"大幅调仓等待确认 - {self.account_name}",
+                message=(
+                    f"对冲空单需要大幅变动: {changes}。连续 {guard.CONFIRMATIONS} 次读数一致后自动执行, "
+                    f"期间仓位保持不变"
+                ),
+            )
+        return True
+
+    @staticmethod
+    def _short_after(delta: PositionDelta, result: ExecutionResult) -> Decimal:
+        """按实际成交量推算执行后的空单"""
+        return delta.current + (result.filled_quantity if delta.delta > 0 else -result.filled_quantity)
+
+    def _report_executions(self, deltas: Iterable[PositionDelta], results: List[ExecutionResult]) -> None:
+        """
+        上报调仓记录和逐张订单。加空是 sell, 减空是 buy。
+        SaaS 每收到一条调仓记录就发一次通知, 所以没有成交也没有失败的不报
+        """
+        if not self.data_reporter:
+            return
+        for delta, result in zip(deltas, results):
+            failed = result.status == ExecutionStatus.FAILED
+            if result.filled_quantity > 0 or failed:
+                self.data_reporter.add_rebalance(
+                    symbol=f"{delta.symbol}USDT",
+                    side="sell" if delta.delta > 0 else "buy",
+                    amount=float(result.target_quantity if failed else result.filled_quantity),
+                    price=float(result.average_price) if result.average_price else None,
+                    status=result.status.value,
+                    before_position=float(delta.current),
+                    after_position=float(self._short_after(delta, result)),
+                    reason=f"rebalance: {result.error}" if result.error else "rebalance",
+                )
+            for order in result.order_results:
+                if not order.success or order.order_id == "SKIPPED":
+                    continue
+                self.data_reporter.add_order(
+                    order_id=order.order_id,
+                    client_order_id=order.client_order_id,
+                    symbol=order.symbol,
+                    side=order.side.lower(),
+                    order_type="maker" if self.order_executor.use_maker_order else "market",
+                    amount=float(order.quantity),
+                    price=float(order.price) if order.price else None,
+                    filled_amount=float(order.filled_quantity),
+                    avg_price=float(order.average_price) if order.average_price else None,
+                    status=REPORTED_ORDER_STATUS.get(order.status, "failed"),
+                )
 
     def _apply_license_gate(self, deltas: dict) -> dict:
         """
@@ -385,7 +465,7 @@ class DeltaNeutralStrategy:
 
     async def cancel_own_orders(self) -> int:
         """撤销本执行器在该账户上的挂单"""
-        n = await cancel_own_open_orders(self.client, ["SOLUSDT", "ETHUSDT", "BTCUSDT"])
+        n = await cancel_own_open_orders(self.client, HEDGE_PAIRS)
         if n:
             logger.info(f"[{self.account_name}] 已撤销 {n} 笔本执行器挂单")
         return n

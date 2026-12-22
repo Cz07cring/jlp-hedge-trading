@@ -26,7 +26,8 @@ class FakeClient:
 
     async def cancel_order(self, symbol, order_id=None, client_order_id=None):
         self.cancelled.append((symbol, order_id))
-        return True
+        self.open_orders = [o for o in self.open_orders if str(o["orderId"]) != order_id]
+        return {"status": "CANCELED"}
 
 
 ORDERS = [

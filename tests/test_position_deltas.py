@@ -1,6 +1,6 @@
 """
 E3: 多头不算对冲 (双向持仓下只统计 SHORT)
-E4: 目标为 0 的腿要平仓
+E4: 目标为 0 属于数据异常, 不能据此平仓
 """
 
 import asyncio
@@ -43,7 +43,7 @@ class FakeClient:
     def __init__(self, positions):
         self.positions = positions
 
-    async def get_positions(self, symbol=None):
+    async def get_positions(self, symbol=None, required_symbols=()):
         return self.positions
 
 
@@ -76,18 +76,10 @@ class LongIsNotHedgeTest(unittest.TestCase):
 
 
 class ZeroTargetTest(unittest.TestCase):
-    def test_zero_target_with_short_is_closed_even_below_min_size(self):
+    def test_zero_target_never_closes_the_short(self):
         pm = _manager()
         targets = {"SOL": _target(0)}
         deltas = pm.calculate_deltas(targets, {"SOL": _pos("SHORT", -5)})
-        significant = pm.filter_significant_deltas(deltas, targets)
-        self.assertIn("SOL", significant)
-        self.assertEqual(significant["SOL"].delta, Decimal("-5"))
-
-    def test_zero_target_without_position_is_skipped(self):
-        pm = _manager()
-        targets = {"SOL": _target(0)}
-        deltas = pm.calculate_deltas(targets, {})
         self.assertEqual(pm.filter_significant_deltas(deltas, targets), {})
 
     def test_short_without_target_entry_warns_but_is_not_closed(self):

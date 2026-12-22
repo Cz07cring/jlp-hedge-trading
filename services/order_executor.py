@@ -11,6 +11,7 @@
 - Maker 模式 (use_maker_order=True): 挂单成交，手续费低
 """
 
+import asyncio
 import logging
 from typing import List, Dict, Optional
 from decimal import Decimal, ROUND_DOWN
@@ -49,6 +50,7 @@ class ExecutionResult:
     filled_quantity: Decimal
     order_results: List[OrderResult]
     error: Optional[str] = None
+    average_price: Optional[Decimal] = None  # 成交均价, 没有成交时为 None
 
 
 class OrderExecutor:
@@ -170,8 +172,9 @@ class OrderExecutor:
                 status=status_mapping[maker_result.status],
                 target_quantity=maker_result.target_quantity,
                 filled_quantity=maker_result.filled_quantity,
-                order_results=[],  # Maker 模式不返回单个 OrderResult
+                order_results=maker_result.orders,
                 error=maker_result.error,
+                average_price=maker_result.average_price or None,
             )
 
         # 原有市价单逻辑
@@ -221,11 +224,13 @@ class OrderExecutor:
                     target_quantity=quantity,
                     filled_quantity=filled,
                     order_results=order_results,
+                    average_price=result.average_price or None,
                 )
             else:
                 return ExecutionResult(
                     symbol=symbol,
-                    status=ExecutionStatus.FAILED,
+                    # 结果未知时可能已经成交: 不算失败, 由策略尽快重新读取持仓
+                    status=ExecutionStatus.PARTIAL if result.outcome_unknown else ExecutionStatus.FAILED,
                     target_quantity=quantity,
                     filled_quantity=Decimal("0"),
                     order_results=order_results,
@@ -347,13 +352,13 @@ class OrderExecutor:
 
     async def execute_all(self, deltas: List[PositionDelta]) -> List[ExecutionResult]:
         """
-        执行所有调仓
+        执行所有调仓。各交易对并行, 一个币种挂单慢不耽误其它币种
 
         Args:
             deltas: 仓位差异列表
 
         Returns:
-            List[ExecutionResult]: 执行结果列表
+            List[ExecutionResult]: 执行结果列表, 与 deltas 顺序一致
         """
         if not deltas:
             logger.info("无需调仓")
@@ -361,17 +366,14 @@ class OrderExecutor:
 
         logger.info(f"开始执行 {len(deltas)} 个调仓订单")
 
-        results = []
-        for delta in deltas:
-            result = await self.execute_delta(delta)
-            results.append(result)
-
-            # 记录结果
+        results = await asyncio.gather(*(self.execute_delta(delta) for delta in deltas))
+        for result in results:
             if result.status == ExecutionStatus.SUCCESS:
                 logger.info(f"✓ {result.symbol}: 成交 {result.filled_quantity}")
             elif result.status == ExecutionStatus.PARTIAL:
                 logger.warning(
                     f"△ {result.symbol}: 部分成交 {result.filled_quantity}/{result.target_quantity}"
+                    f" - {result.error or '下一轮继续'}"
                 )
             elif result.status == ExecutionStatus.SKIPPED:
                 logger.info(f"○ {result.symbol}: 跳过 - {result.error}")
