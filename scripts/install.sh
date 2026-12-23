@@ -36,6 +36,8 @@ PRIVATE_KEY_PROVIDED=false
 PRE_AUTO_UPDATE_INTERVAL="${AUTO_UPDATE_INTERVAL:-300}"
 PRE_CLOUD_API_URL="${CLOUD_API_URL:-https://jlp.finance}"
 PRE_HEDGE_API_URL="${HEDGE_API_URL:-https://api.jlp.finance}"
+# 把运行日志上传到平台；留空时沿用上次安装的设置，首次安装默认开启
+PRE_LOG_UPLOAD="${LOG_UPLOAD:-}"
 
 # 拆单配置（可通过命令行传入）
 PRE_SPLIT_ORDER_ENABLED="${SPLIT_ORDER_ENABLED:-true}"
@@ -174,6 +176,7 @@ read_tty() {
 
 validate_config_values() {
     PRE_AUTO_UPDATE="$(normalize_bool "$PRE_AUTO_UPDATE" "AUTO_UPDATE")"
+    PRE_LOG_UPLOAD="$(normalize_bool "$PRE_LOG_UPLOAD" "LOG_UPLOAD")"
     PRE_SPLIT_ORDER_ENABLED="$(normalize_bool "$PRE_SPLIT_ORDER_ENABLED" "SPLIT_ORDER_ENABLED")"
 
     validate_integer "$PRE_AUTO_UPDATE_INTERVAL" "AUTO_UPDATE_INTERVAL"
@@ -498,6 +501,12 @@ configure_env() {
         PRIVATE_KEY="$PRIVATE_KEY_PLACEHOLDER"
     fi
 
+    # 下面会重写 .env：用户关过日志上传时，重装后要保持关闭
+    if [ -z "$PRE_LOG_UPLOAD" ] && [ -f "$INSTALL_DIR/.env" ]; then
+        PRE_LOG_UPLOAD="$(sed -n 's/^LOG_UPLOAD=//p' "$INSTALL_DIR/.env" | tail -n 1 | tr -d "\"' \r")"
+    fi
+    PRE_LOG_UPLOAD="${PRE_LOG_UPLOAD:-true}"
+
     validate_config_values
 
     # 配置文件含 License Key / 私钥，仅所有者可读写
@@ -518,6 +527,7 @@ AUTO_UPDATE_INTERVAL=$PRE_AUTO_UPDATE_INTERVAL
 
 # Logging
 LOG_LEVEL=INFO
+LOG_UPLOAD=$PRE_LOG_UPLOAD
 TZ=Asia/Shanghai
 
 # Order Splitting Config
@@ -750,6 +760,11 @@ show_completion() {
     echo -e "${YELLOW}Monitor & Notifications:${NC}"
     echo "  Dashboard:      https://jlp.finance/dashboard"
     echo "  Notifications:  https://jlp.finance/hedge/config"
+    if is_truthy "$PRE_LOG_UPLOAD"; then
+        echo "  Run logs:       uploaded without private keys, see https://jlp.finance/hedge/logs  (LOG_UPLOAD=false in .env turns this off)"
+    else
+        echo "  Run logs:       stay on this server (LOG_UPLOAD=false)"
+    fi
     echo ""
     
     # 如果需要重新登录才能使用 docker

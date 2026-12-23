@@ -98,6 +98,29 @@ class InstallScriptEvmTests(unittest.TestCase):
             self.assertEqual(config.accounts[0].asterdex.user_address, solana)
             self.assertEqual(config.accounts[0].asterdex.chain, "evm")
 
+    def test_reinstall_keeps_log_upload_switched_off(self):
+        # 重装会重写 .env; 悄悄重新打开上传, 等于没有经过用户同意就外发日志
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "jlp-hedge" / ".env"
+
+            def installed(**env):
+                result = run_configure(tmp, **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return [line for line in env_file.read_text().splitlines() if line.startswith("LOG_UPLOAD")]
+
+            self.assertEqual(installed(), ["LOG_UPLOAD=true"])
+            for written in ("LOG_UPLOAD=false", 'LOG_UPLOAD="off"', "LOG_UPLOAD=0\r"):
+                with self.subTest(written=written):
+                    text = env_file.read_text().replace("LOG_UPLOAD=true", written)
+                    env_file.write_bytes(text.encode())
+                    self.assertEqual(installed(), ["LOG_UPLOAD=false"])
+                    self.assertEqual(installed(LOG_UPLOAD="true"), ["LOG_UPLOAD=true"])
+            self.assertEqual(installed(LOG_UPLOAD="false"), ["LOG_UPLOAD=false"])
+
+            # .env 来自旧版本, 没有这一项
+            env_file.write_text("LICENSE_KEY=x\n")
+            self.assertEqual(installed(), ["LOG_UPLOAD=true"])
+
     def test_rejects_bad_main_wallet_without_echo(self):
         for bad in ("0x1234", "not-an-address", "5" * 88):
             with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
