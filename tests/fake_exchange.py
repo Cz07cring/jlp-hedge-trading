@@ -1,4 +1,4 @@
-"""内存版 AsterDex V3 + 对冲 API: 真实 HTTP 客户端和策略都参与, 时间是虚拟的"""
+"""内存版 AsterDex V3 + 对冲 API + SaaS 平台: 真实 HTTP 客户端和策略都参与, 时间是虚拟的"""
 
 import asyncio
 import json
@@ -75,6 +75,8 @@ class FakeExchange:
         self.requests = []
         self.max_live = defaultdict(int)
         self.extremes = {p: [self.short[p], self.short[p]] for p in PAIRS}
+        self.platform = {}  # get-config 返回的 data; None 表示接口报 500
+        self.reports = []  # 上报到平台的数据
 
     # ---- 场景控制 ----
 
@@ -120,6 +122,9 @@ class FakeExchange:
         if request.url.host == "hedge.test":
             await asyncio.sleep(self.LATENCY)
             return httpx.Response(200, content=json.dumps(self._hedge(D(params["jlp_amount"]))))
+        if request.url.host == "saas.test":
+            await asyncio.sleep(self.LATENCY)
+            return self._saas(path, request)
 
         self.requests.append((self.loop.time(), request.method, path, params))
         await asyncio.sleep(self.LATENCY)
@@ -150,6 +155,16 @@ class FakeExchange:
             await asyncio.sleep(10)
             raise httpx.ReadTimeout("timeout", request=request)
         return httpx.Response(status, json=body)
+
+    def _saas(self, path, request):
+        if path.endswith("/hedge/verify"):
+            return httpx.Response(200, json={"valid": True, "plan_type": "lifetime", "max_accounts": 100})
+        if path.endswith("/executor/get-config"):
+            if self.platform is None:
+                return httpx.Response(500, json={"success": False, "message": "Internal server error"})
+            return httpx.Response(200, json={"success": True, "data": self.platform})
+        self.reports.append(json.loads(request.content))
+        return httpx.Response(200, json={"success": True, "data": {"saved": 1}})
 
     def _hedge(self, jlp_amount):
         prices = {"SOL": 100.0, "ETH": 2000.0, "BTC": 50000.0}
@@ -217,6 +232,13 @@ class FakeExchange:
             assert self.dual or params.get("reduceOnly") == "true", "平空单没有只减仓标记"
             if quantity > self.short[pair]:
                 return 400, {"code": -2022, "msg": "ReduceOnly Order is rejected."}
+        if params.get("type") == "MARKET":
+            order = {"orderId": len(self.orders) + 1, "clientOrderId": f"market_{len(self.orders) + 1}",
+                     "symbol": pair, "side": side, "type": "MARKET", "origQty": quantity, "executedQty": D(0),
+                     "price": self.bid[pair], "status": "NEW", "time": self.loop.time()}
+            self.orders[order["clientOrderId"]] = order
+            self.fill(pair)
+            return 200, self._view(order)
         price = D(params["price"])
         best = self.bid[pair] if closing else self.ask(pair)
         if params.get("pegPriceType") == "QUEUE_1":

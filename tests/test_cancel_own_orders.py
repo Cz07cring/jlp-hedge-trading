@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main as main_module
 from services.maker_order_executor import cancel_own_open_orders
-from strategies.delta_neutral import DeltaNeutralStrategy
+from tests.fake_exchange import make_strategy
 
 
 class FakeClient:
@@ -55,10 +55,8 @@ class CancelOwnOrdersTest(unittest.TestCase):
 
     def test_strategy_initialize_cancels_leftover_orders(self):
         client = FakeClient(ORDERS)
-        strategy = DeltaNeutralStrategy.__new__(DeltaNeutralStrategy)
-        strategy.account_name = "acct-1"
+        strategy = make_strategy()
         strategy.client = client
-        strategy.account_config = SimpleNamespace(trading=SimpleNamespace(leverage=1))
         strategy.data_reporter = None
 
         async def set_leverage(symbol, leverage):

@@ -18,6 +18,7 @@ from typing import Optional
 sys.path.insert(0, str(Path(__file__).parent))
 
 from config.settings import load_config, get_config
+from config.strategy_settings import parse_overrides
 from strategies.delta_neutral import DeltaNeutralStrategy
 from clients.asterdex_client import AsterDexError, DEPOSIT_REQUIRED_CODE
 
@@ -66,6 +67,7 @@ class HedgeBot:
         self.data_reporter: Optional[DataReporter] = None
         self.config_sync: Optional[ConfigSync] = None
         self.cloud_enabled = False
+        self._platform_overrides: dict = {}  # 用户在平台上改过的策略参数
 
     async def initialize(self):
         """初始化机器人"""
@@ -206,6 +208,8 @@ class HedgeBot:
             except ValueError as e:
                 logger.error(f"账户 [{account.name}] 配置有误, 请检查 data/accounts.json: {e}")
                 return False
+            if self.cloud_enabled:
+                strategy.set_platform_overrides(self._platform_overrides)
             try:
                 await strategy.initialize()
             except AsterDexError as e:
@@ -226,10 +230,10 @@ class HedgeBot:
         return True
 
     def _on_config_change(self, new_config: dict):
-        """配置变更回调"""
-        logger.info("检测到云端配置变更，更新策略参数...")
-        # TODO: 更新策略参数
-        # 这里可以通知各策略更新配置
+        """配置变更回调: 把用户在平台上改过的策略参数交给各策略, 下一轮调仓生效"""
+        self._platform_overrides = parse_overrides(new_config["strategy"])
+        for strategy in self.strategies:
+            strategy.set_platform_overrides(self._platform_overrides)
 
     async def run(self):
         """运行机器人"""
@@ -380,7 +384,7 @@ async def test_cloud_connection():
     config_sync = ConfigSync(client)
     if await config_sync.sync():
         logger.info("  ✓ 配置同步成功")
-        logger.info(f"    - 调仓阈值: {config_sync.get_rebalance_threshold()}")
+        logger.info(f"    - 平台上改过的策略参数: {parse_overrides(config_sync.strategy_config) or '无'}")
         logger.info(f"    - Telegram: {'启用' if config_sync.is_telegram_enabled() else '禁用'}")
         logger.info(f"    - 企业微信: {'启用' if config_sync.is_wecom_enabled() else '禁用'}")
     else:

@@ -58,7 +58,8 @@ class ConfigSync:
             }
             
             # 更新配置
-            self.strategy_config = config.get("strategy", {})
+            # 响应里没有策略参数时保留上次的, 避免把已生效的用户设置冲掉
+            self.strategy_config = config.get("strategy") or self.strategy_config
             self.notification_config = config.get("notification", {})
             self.preferences = config.get("preferences", {})
             self.executor_update = config.get("executor", {})
@@ -120,34 +121,6 @@ class ConfigSync:
                 await asyncio.sleep(60)
     
     # ========== 配置获取接口 ==========
-    
-    def get_rebalance_threshold(self) -> float:
-        """获取调仓阈值"""
-        return float(self.strategy_config.get("rebalanceThreshold", "0.02"))
-    
-    def get_rebalance_interval(self) -> int:
-        """获取调仓间隔（秒）"""
-        return int(self.strategy_config.get("rebalanceInterval", 300))
-    
-    def get_leverage(self) -> int:
-        """获取杠杆倍数"""
-        return int(self.strategy_config.get("leverage", 1))
-    
-    def is_maker_order_enabled(self) -> bool:
-        """是否启用 Maker 订单"""
-        return self.strategy_config.get("useMakerOrder", True)
-    
-    def get_order_timeout(self) -> int:
-        """获取订单超时时间（秒）"""
-        return int(self.strategy_config.get("orderTimeout", 60))
-    
-    def is_split_order_enabled(self) -> bool:
-        """是否启用拆单"""
-        return self.strategy_config.get("splitOrderEnabled", True)
-    
-    def get_split_order_threshold(self) -> float:
-        """获取拆单阈值（USD）"""
-        return float(self.strategy_config.get("splitOrderThreshold", "1500"))
     
     def is_telegram_enabled(self) -> bool:
         """是否启用 Telegram 通知"""

@@ -131,7 +131,7 @@ Connect to [JLP Hedge SaaS](https://jlp.finance) for:
 |---------|-------------|
 | 📊 Real-time Dashboard | Monitor equity, profits, and positions online |
 | 🔔 Notifications | Telegram / WeChat alerts |
-| ⚙️ Remote Config | Adjust strategy parameters online |
+| ⚙️ Remote Config | Strategy settings changed on the platform apply from the next rebalance check ([details](docs/configuration.md#platform-settings)) |
 | 📈 Historical Data | Equity curves and rebalance history |
 | 🔄 Multi-Account | Lifetime plan supports up to 100 accounts |
 
@@ -299,7 +299,7 @@ AsterDex V3 的每个请求都由 EVM API 钱包签名，所以 `chain` 固定�
 |------|------|
 | 📊 实时仪表盘 | 在线查看净值、收益、持仓 |
 | 🔔 通知推送 | Telegram / 企业微信告警 |
-| ⚙️ 远程配置 | 在线调整策略参数 |
+| ⚙️ 远程配置 | 平台上改过的策略参数从下一轮调仓开始生效，没改过的保持本地配置（[说明](docs/configuration.md#platform-settings)） |
 | 📈 历史数据 | 净值曲线、调仓记录 |
 | 🔄 多账户管理 | 终身版支持多账户 |
 

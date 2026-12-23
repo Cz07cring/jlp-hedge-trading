@@ -12,7 +12,7 @@ Delta-Neutral 对冲策略
 
 import logging
 import asyncio
-from typing import Dict, Iterable, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
 from datetime import datetime
 from decimal import Decimal
 
@@ -22,7 +22,8 @@ from services.order_executor import ExecutionResult, ExecutionStatus, OrderExecu
 from services.maker_order_config import MakerOrderConfig
 from services.maker_order_executor import cancel_own_open_orders
 from services.risk_monitor import RiskMonitor, AlertLevel
-from config.settings import AccountConfig, GlobalConfig
+from config.settings import AccountConfig, GlobalConfig, MakerOrderSettings
+from config.strategy_settings import StrategySettings
 
 # 类型提示，避免循环导入
 if TYPE_CHECKING:
@@ -76,6 +77,12 @@ class DeltaNeutralStrategy:
         self.data_reporter = data_reporter
         self.license_manager = license_manager
 
+        # 当前生效的策略参数; 平台上改过的字段由 set_platform_overrides 传入, 每轮开始前采用
+        self.settings = StrategySettings.build(account_config.trading, global_config, {})
+        self._overrides: Dict[str, Any] = {}
+        self._next_overrides: Dict[str, Any] = {}
+        self._leverage_todo: List[str] = []  # 还没有设置成功的交易对
+
         # 初始化 AsterDex 客户端 (支持 EVM 和 Solana 两种模式)
         asterdex_cfg = account_config.asterdex
         self.client = AsterDexClient(
@@ -94,43 +101,13 @@ class DeltaNeutralStrategy:
         self.position_manager = PositionManager(
             asterdex_client=self.client,
             hedge_api_url=global_config.hedge_api_url,
-            rebalance_threshold=global_config.rebalance_threshold,
-            min_order_sizes=account_config.trading.min_order_size,
+            rebalance_threshold=self.settings.rebalance_threshold,
+            min_order_sizes=self.settings.min_order_size,
             license_key=license_key,
         )
 
         # 初始化订单执行器
-        maker_settings = account_config.trading.maker_order
-        use_maker = maker_settings.enabled
-
-        if use_maker:
-            # 使用 Maker 模式
-            maker_config = MakerOrderConfig(
-                order_timeout=maker_settings.order_timeout,
-                total_timeout=maker_settings.total_timeout,
-                check_interval_ms=maker_settings.check_interval_ms,
-                price_tolerance=maker_settings.price_tolerance,
-                max_iterations=maker_settings.max_iterations,
-                # 拆单配置
-                split_order_enabled=maker_settings.split_order_enabled,
-                split_order_threshold=maker_settings.split_order_threshold,
-                split_order_min_value=maker_settings.split_order_min_value,
-                split_order_max_value=maker_settings.split_order_max_value,
-            )
-            self.order_executor = OrderExecutor(
-                asterdex_client=self.client,
-                use_maker_order=True,
-                maker_config=maker_config,
-            )
-            logger.info(f"[{self.account_name}] 使用 Maker 挂单模式 (拆单: {maker_config.split_order_enabled})")
-        else:
-            # 使用市价单模式
-            self.order_executor = OrderExecutor(
-                asterdex_client=self.client,
-                slippage=account_config.trading.slippage,
-                use_market_order=True,
-            )
-            logger.info(f"[{self.account_name}] 使用市价单模式")
+        self.order_executor = self._build_order_executor(self.settings.maker_order)
 
         # 初始化风险监控
         license_key = cloud_client.config.license_key if cloud_client else None
@@ -155,19 +132,74 @@ class DeltaNeutralStrategy:
 
         logger.info(f"策略初始化完成: {self.account_name}")
 
+    def _build_order_executor(self, maker_settings: MakerOrderSettings) -> OrderExecutor:
+        """按配置创建 Maker 或市价单执行器"""
+        if not maker_settings.enabled:
+            logger.info(f"[{self.account_name}] 使用市价单模式")
+            return OrderExecutor(
+                asterdex_client=self.client,
+                slippage=self.account_config.trading.slippage,
+                use_market_order=True,
+            )
+        maker_config = MakerOrderConfig(
+            order_timeout=maker_settings.order_timeout,
+            total_timeout=maker_settings.total_timeout,
+            check_interval_ms=maker_settings.check_interval_ms,
+            price_tolerance=maker_settings.price_tolerance,
+            max_iterations=maker_settings.max_iterations,
+            # 拆单配置
+            split_order_enabled=maker_settings.split_order_enabled,
+            split_order_threshold=maker_settings.split_order_threshold,
+            split_order_min_value=maker_settings.split_order_min_value,
+            split_order_max_value=maker_settings.split_order_max_value,
+        )
+        logger.info(f"[{self.account_name}] 使用 Maker 挂单模式 (拆单: {maker_config.split_order_enabled})")
+        return OrderExecutor(
+            asterdex_client=self.client,
+            use_maker_order=True,
+            maker_config=maker_config,
+        )
+
+    def set_platform_overrides(self, overrides: Dict[str, Any]) -> None:
+        """记下用户在平台上改过的参数, 下一轮开始前生效, 不打断进行中的调仓"""
+        self._next_overrides = overrides
+
+    def _refresh_settings(self) -> None:
+        """采用最近一次收到的平台参数"""
+        if self._next_overrides == self._overrides:
+            return
+        self._overrides = self._next_overrides
+        old = self.settings
+        new = StrategySettings.build(self.account_config.trading, self.global_config, self._overrides)
+        self.settings = new
+        self.position_manager.rebalance_threshold = new.rebalance_threshold
+        self.position_manager.min_order_sizes = new.min_order_size
+        if new.maker_order != old.maker_order:
+            self.order_executor = self._build_order_executor(new.maker_order)
+        if new.leverage != old.leverage:
+            self._leverage_todo = list(HEDGE_PAIRS)
+
+        changes = ", ".join(f"{name}={value}" for name, value in self._overrides.items())
+        logger.info(f"[{self.account_name}] 采用平台策略参数: {changes or '无, 全部使用本地配置'}")
+
+    async def _set_leverage(self) -> None:
+        """设置杠杆; 失败的交易对留到下一轮重试"""
+        leverage = self.settings.leverage
+        for symbol in list(self._leverage_todo):
+            try:
+                await self.client.set_leverage(symbol, leverage)
+                self._leverage_todo.remove(symbol)
+                logger.info(f"设置 {symbol} 杠杆为 {leverage}x")
+            except Exception as e:
+                logger.warning(f"设置 {symbol} 杠杆失败, 下一轮重试: {e}")
+
     async def initialize(self):
         """策略初始化 (设置杠杆等)"""
         logger.info(f"[{self.account_name}] 初始化策略...")
 
-        leverage = self.account_config.trading.leverage
-
-        # 设置杠杆
-        for symbol in HEDGE_PAIRS:
-            try:
-                await self.client.set_leverage(symbol, leverage)
-                logger.info(f"设置 {symbol} 杠杆为 {leverage}x")
-            except Exception as e:
-                logger.warning(f"设置 {symbol} 杠杆失败: {e}")
+        self._refresh_settings()
+        self._leverage_todo = list(HEDGE_PAIRS)
+        await self._set_leverage()
 
         # 撤销上次运行遗留的挂单 (崩溃/强杀后可能残留 GTX 单)
         await self.cancel_own_orders()
@@ -226,6 +258,10 @@ class DeltaNeutralStrategy:
         self._recheck_soon = False
 
         try:
+            # 上一轮已经结束, 此时换参数不会影响进行中的挂单
+            self._refresh_settings()
+            await self._set_leverage()
+
             # 1. 先撤干净自己的挂单再读持仓: 残留挂单随时可能成交, 会让这一轮重复下单
             await cancel_own_open_orders(self.client, HEDGE_PAIRS, strict=True)
             status = await self.position_manager.get_hedge_status()
@@ -338,9 +374,8 @@ class DeltaNeutralStrategy:
     async def run_loop(self):
         """运行主循环"""
         self.is_running = True
-        interval = self.global_config.rebalance_interval
 
-        logger.info(f"[{self.account_name}] 开始主循环，间隔 {interval} 秒")
+        logger.info(f"[{self.account_name}] 开始主循环，间隔 {self.settings.rebalance_interval} 秒")
 
         while self.is_running:
             try:
@@ -349,6 +384,7 @@ class DeltaNeutralStrategy:
                 logger.exception(f"[{self.account_name}] 循环执行异常: {e}")
 
             # 等待下一次
+            interval = self.settings.rebalance_interval
             await asyncio.sleep(min(RECHECK_DELAY, interval) if self._recheck_soon else interval)
 
     def _handle_missing_jlp(self, status: HedgeStatus) -> None:
