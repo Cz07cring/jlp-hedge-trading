@@ -25,7 +25,7 @@
 services:
   jlp-hedge:
     # 使用官方镜像
-    image: ${DOCKER_IMAGE:-ring07c/jlphedge:1.2.10}
+    image: ${DOCKER_IMAGE:-ring07c/jlphedge:1.2.11}
     container_name: jlp-hedge-executor
     # unless-stopped：主机重启后自动恢复（on-failure 在 Docker 重启后不会拉起容器）
     # 启动失败（License 被拒、主钱包未入金 -5050）时程序先等 60 秒再退出，约每分钟重试一次
@@ -48,7 +48,7 @@ services:
       # ===== 必填配置 =====
       # License Key（从 https://jlp.finance/settings/license 获取）
       - LICENSE_KEY=${LICENSE_KEY:?LICENSE_KEY is required}
-      - DOCKER_IMAGE=${DOCKER_IMAGE:-ring07c/jlphedge:1.2.10}
+      - DOCKER_IMAGE=${DOCKER_IMAGE:-ring07c/jlphedge:1.2.11}
       - AUTO_UPDATE=${AUTO_UPDATE:-false}
       
       # ===== 云端配置（可选）=====

@@ -75,7 +75,7 @@ class InstallScriptEvmTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path.name)
 
             env_text = (install_dir / ".env").read_text()
-            self.assertIn("DOCKER_IMAGE=ring07c/jlphedge:1.2.10", env_text)
+            self.assertIn("DOCKER_IMAGE=ring07c/jlphedge:1.2.11", env_text)
             self.assertIn("AUTO_UPDATE=false", env_text)
             self.assertNotIn("ASTERDEX_API", env_text)
 
@@ -160,7 +160,7 @@ class InstallScriptEvmTests(unittest.TestCase):
 
     def test_defaults_are_pinned_and_auto_update_off(self):
         text = SCRIPT.read_text(encoding="utf-8")
-        self.assertIn('DEFAULT_DOCKER_IMAGE="ring07c/jlphedge:1.2.10"', text)
+        self.assertIn('DEFAULT_DOCKER_IMAGE="ring07c/jlphedge:1.2.11"', text)
         self.assertIn('PRE_AUTO_UPDATE="${AUTO_UPDATE:-false}"', text)
         self.assertNotIn('"chain": "solana"', text)
         self.assertNotIn("ASTERDEX_API_SECRET", text)
