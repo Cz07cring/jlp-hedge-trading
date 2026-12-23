@@ -183,7 +183,7 @@ class QueueTest(LogUploadCase):
             "ab" * 65,  # 签名
             LICENSE,
             "4" * 87,  # Solana 私钥
-            "REMOVED",  # Telegram Bot Token
+            "7123456789:" + "AAH-fake_" * 4,  # Telegram Bot Token, 拼接而成, 免得密钥扫描误报
         ]
 
         def produce():
