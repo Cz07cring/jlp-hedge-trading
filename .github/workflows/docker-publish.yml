@@ -153,7 +153,7 @@ jobs:
 
             ## 快速开始
 
-            1. 访问 [jlp.finance/download](https://jlp.finance/download) 获取配置
-            2. 运行安装脚本或使用 Docker Compose
+            1. 在 [jlp.finance/settings/license](https://jlp.finance/settings/license) 获取 License Key
+            2. 新服务器运行安装脚本；已开启网页升级的服务器，在同一页面确认升级
 
             详细文档: https://jlp.finance/docs

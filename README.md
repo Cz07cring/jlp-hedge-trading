@@ -22,33 +22,40 @@ JLP Hedge Trading is an automated delta-neutral hedging system for JLP (Jupiter 
 
 ### Quick Start
 
-#### 🐳 Option 1: Docker (Recommended)
+#### 📦 Option 1: Install Script (Recommended)
+
+```bash
+curl -fsSL https://jlp.finance/install.sh | sudo -E bash
+```
+
+For Ubuntu and Debian servers. The script installs Docker if it is missing, asks for your License Key and wallet settings, and starts the executor in `~/jlp-hedge`. The [deployment guide](https://jlp.finance/docs/deployment) explains each prompt.
+
+#### 🐳 Option 2: Docker Compose
 
 ```bash
 # 1. Create directories
-mkdir -p ~/jlp-hedge/{config,data,logs}
+mkdir -p ~/jlp-hedge/{data,logs}
 cd ~/jlp-hedge
 
-# 2. Download docker-compose.yml
+# 2. Download docker-compose.yml and the account template
 curl -fsSL https://raw.githubusercontent.com/Cz07cring/jlp-hedge-trading/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/Cz07cring/jlp-hedge-trading/main/config/accounts.example.json -o data/accounts.json
 
-# 3. Create config file (use Config Generator at jlp.finance/download)
-# Edit config/accounts.json with your credentials
+# 3. Fill in your wallet settings
+nano data/accounts.json
 
 # 4. Create .env file
 echo "LICENSE_KEY=JLP-XXXX-XXXX-XXXX-XXXX" > .env
 
-# 5. Start service
+# 5. Protect the files. The container runs as UID 1000
+chmod 600 .env data/accounts.json
+sudo chown -R 1000:1000 data logs
+
+# 6. Start service
 docker compose up -d
 
 # View logs
 docker compose logs -f
-```
-
-#### 📦 Option 2: Quick Install Script
-
-```bash
-curl -fsSL https://jlp.finance/install.sh | sudo -E bash
 ```
 
 #### 🐍 Option 3: Python Manual Installation
@@ -67,6 +74,18 @@ cp config/accounts.example.json config/accounts.json
 python main.py
 ```
 
+### Upgrades and Logs
+
+**Upgrade from the web page.** Run this once on the server:
+
+```bash
+curl -fsSL https://jlp.finance/enable-updates.sh | sudo -E bash
+```
+
+New versions then appear at [jlp.finance/settings/license](https://jlp.finance/settings/license). Nothing is upgraded until you approve it there. The upgrade waits for the current rebalance to finish. If the new version cannot read your positions, the previous version is restored. `.env` must contain `DOCKER_IMAGE` with a version tag, as `install.sh` writes it.
+
+**Read logs on the web page (version 1.2.11 or later).** The executor uploads new log lines every 30 seconds to [jlp.finance/hedge/logs](https://jlp.finance/hedge/logs). They are kept for 7 days. Private keys, signatures and the License Key are removed before the upload. Wallet addresses and positions are included. Set `LOG_UPLOAD=false` in `.env` to keep logs on your server only.
+
 ### Environment Variables
 
 | Variable | Required | Default | Description |
@@ -76,6 +95,7 @@ python main.py
 | `HEDGE_API_URL` | ❌ | `https://api.jlp.finance` | Hedge calculation API endpoint |
 | `CLOUD_ENABLED` | ❌ | `true` | Enable cloud features |
 | `REPORT_INTERVAL` | ❌ | `300` | Data reporting interval (seconds) |
+| `LOG_UPLOAD` | ❌ | `true` | Upload run logs to the platform (version 1.2.11 or later) |
 | `LOG_LEVEL` | ❌ | `INFO` | Log level (DEBUG/INFO/WARNING/ERROR) |
 | `TZ` | ❌ | `Asia/Shanghai` | Timezone |
 | `SPLIT_ORDER_ENABLED` | ❌ | `true` | Enable order splitting |
@@ -121,7 +141,7 @@ python main.py
 
 AsterDex V3 signs every request with an EVM API wallet, so `chain` is always `"evm"`. `user_address` is the main wallet that deposited on AsterDex: an EVM address (`0x...`) or a Solana address, written exactly as AsterDex shows it (an account without a deposit gets `-5050`). `signer_address` / `private_key` are the API wallet used for EIP-712 signing and are EVM in both cases. Keep the private key only in `data/accounts.json` on your server (`chmod 600`). Accounts with `chain: "solana"` (the old V1 API key setup) are rejected at startup.
 
-💡 **Tip**: Use the [Config Generator](https://jlp.finance/download) to easily create your configuration.
+💡 **Tip**: The [License page](https://jlp.finance/settings/license) has a config generator that creates this file for you.
 
 ### Cloud Features
 
@@ -131,6 +151,7 @@ Connect to [JLP Hedge SaaS](https://jlp.finance) for:
 |---------|-------------|
 | 📊 Real-time Dashboard | Monitor equity, profits, and positions online |
 | 🔔 Notifications | Telegram / WeChat alerts |
+| 📜 Run Logs | Read executor logs without logging in to the server |
 | ⚙️ Remote Config | Strategy settings changed on the platform apply from the next rebalance check ([details](docs/configuration.md#platform-settings)) |
 | 📈 Historical Data | Equity curves and rebalance history |
 | 🔄 Multi-Account | Lifetime plan supports up to 100 accounts |
@@ -145,7 +166,7 @@ Connect to [JLP Hedge SaaS](https://jlp.finance) for:
 
 ### Security
 
-- ✅ **Local API Keys** - Sensitive credentials stored only on your server
+- ✅ **Local Private Keys** - The API wallet private key is stored only on your server
 - ✅ **Open Source** - Full code available for audit
 - ✅ **Cloud Optional** - Can run completely offline
 - ✅ **Non-root User** - Docker runs as non-root for security
@@ -155,7 +176,7 @@ Connect to [JLP Hedge SaaS](https://jlp.finance) for:
 - 🌐 **Website**: [jlp.finance](https://jlp.finance)
 - 📊 **Dashboard**: [jlp.finance/dashboard](https://jlp.finance/dashboard)
 - 📖 **Documentation**: [jlp.finance/docs](https://jlp.finance/docs)
-- ⚙️ **Config Generator**: [jlp.finance/download](https://jlp.finance/download)
+- ⚙️ **License and Deployment**: [jlp.finance/settings/license](https://jlp.finance/settings/license)
 
 ---
 
@@ -175,36 +196,41 @@ JLP Hedge Trading 是一个 JLP (Jupiter Liquidity Pool) 代币的 Delta 中性�
 
 ### 快速开始
 
-#### 🐳 方式一：Docker 部署（推荐）
-
-```bash
-# 1. 创建目录
-mkdir -p ~/jlp-hedge/{config,data,logs}
-cd ~/jlp-hedge
-
-# 2. 下载 docker-compose.yml
-curl -fsSL https://raw.githubusercontent.com/Cz07cring/jlp-hedge-trading/main/docker-compose.yml -o docker-compose.yml
-
-# 3. 创建配置文件（推荐使用 jlp.finance/download 的配置生成器）
-# 编辑 config/accounts.json 填入你的凭证
-
-# 4. 创建 .env 文件
-echo "LICENSE_KEY=JLP-XXXX-XXXX-XXXX-XXXX" > .env
-
-# 5. 启动服务
-docker compose up -d
-
-# 查看日志
-docker compose logs -f
-```
-
-#### 📦 方式二：一键安装脚本
+#### 📦 方式一：一键安装脚本（推荐）
 
 ```bash
 curl -fsSL https://jlp.finance/install.sh | sudo -E bash
 ```
 
-脚本会自动：检查 Docker → 创建目录 → 下载配置 → 引导填写凭证 → 启动服务
+适用于 Ubuntu 和 Debian 服务器。脚本会安装 Docker（如果没有），引导填写 License Key 和钱包配置，然后在 `~/jlp-hedge` 启动执行器。每一步的填写说明见[部署指南](https://jlp.finance/zh/docs/deployment)。
+
+#### 🐳 方式二：Docker Compose 部署
+
+```bash
+# 1. 创建目录
+mkdir -p ~/jlp-hedge/{data,logs}
+cd ~/jlp-hedge
+
+# 2. 下载 docker-compose.yml 和账户配置模板
+curl -fsSL https://raw.githubusercontent.com/Cz07cring/jlp-hedge-trading/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/Cz07cring/jlp-hedge-trading/main/config/accounts.example.json -o data/accounts.json
+
+# 3. 填写钱包配置
+nano data/accounts.json
+
+# 4. 创建 .env 文件
+echo "LICENSE_KEY=JLP-XXXX-XXXX-XXXX-XXXX" > .env
+
+# 5. 限制文件权限。容器以 UID 1000 运行
+chmod 600 .env data/accounts.json
+sudo chown -R 1000:1000 data logs
+
+# 6. 启动服务
+docker compose up -d
+
+# 查看日志
+docker compose logs -f
+```
 
 #### 🐍 方式三：Python 手动安装
 
@@ -222,6 +248,18 @@ cp config/accounts.example.json config/accounts.json
 python main.py
 ```
 
+### 升级和日志
+
+**在网页上升级。** 先在服务器上运行一次：
+
+```bash
+curl -fsSL https://jlp.finance/enable-updates.sh | sudo -E bash
+```
+
+之后新版本会显示在 [jlp.finance/settings/license](https://jlp.finance/zh/settings/license)，你确认后才会升级。升级会等当前调仓结束。新版本读不到仓位时，自动退回旧版本。`.env` 里要有带版本号的 `DOCKER_IMAGE`，`install.sh` 会自动写入。
+
+**在网页上看日志（1.2.11 起）。** 执行器每 30 秒把新日志上传到 [jlp.finance/hedge/logs](https://jlp.finance/zh/hedge/logs)，保留 7 天。上传前会去掉私钥、签名和 License Key，钱包地址和仓位会保留。在 `.env` 里设置 `LOG_UPLOAD=false`，日志就只留在你的服务器上。
+
 ### 环境变量
 
 | 变量 | 必填 | 默认值 | 说明 |
@@ -231,6 +269,7 @@ python main.py
 | `HEDGE_API_URL` | ❌ | `https://api.jlp.finance` | 对冲计算 API 地址 |
 | `CLOUD_ENABLED` | ❌ | `true` | 启用云端功能 |
 | `REPORT_INTERVAL` | ❌ | `300` | 数据上报间隔（秒） |
+| `LOG_UPLOAD` | ❌ | `true` | 把运行日志上传到平台（1.2.11 起） |
 | `LOG_LEVEL` | ❌ | `INFO` | 日志级别 |
 | `TZ` | ❌ | `Asia/Shanghai` | 时区 |
 | `SPLIT_ORDER_ENABLED` | ❌ | `true` | 是否启用拆单 |
@@ -277,7 +316,7 @@ python main.py
 
 AsterDex V3 的每个请求都由 EVM API 钱包签名，所以 `chain` 固定写 `"evm"`。`user_address` 是在 AsterDex 入过金的主钱包，可以是 EVM 地址（`0x...`）或 Solana 地址，按 AsterDex 显示的原样填写（没有入金时 V3 返回 `-5050`）。`signer_address` / `private_key` 是用于 EIP-712 签名的 API 钱包，两种主钱包都用 EVM 格式。私钥只保存在服务器的 `data/accounts.json`（`chmod 600`）。`chain: "solana"`（旧的 V1 API Key 方式）启动时直接报错。
 
-💡 **提示**：访问 [配置生成器](https://jlp.finance/download) 一键生成完整配置。
+💡 **提示**：[授权页](https://jlp.finance/zh/settings/license)有配置生成器，可以直接生成这个文件。
 
 ### 参数说明
 
@@ -299,6 +338,7 @@ AsterDex V3 的每个请求都由 EVM API 钱包签名，所以 `chain` 固定�
 |------|------|
 | 📊 实时仪表盘 | 在线查看净值、收益、持仓 |
 | 🔔 通知推送 | Telegram / 企业微信告警 |
+| 📜 运行日志 | 不登录服务器就能查看执行器日志 |
 | ⚙️ 远程配置 | 平台上改过的策略参数从下一轮调仓开始生效，没改过的保持本地配置（[说明](docs/configuration.md#platform-settings)） |
 | 📈 历史数据 | 净值曲线、调仓记录 |
 | 🔄 多账户管理 | 终身版支持多账户 |
@@ -313,7 +353,7 @@ AsterDex V3 的每个请求都由 EVM API 钱包签名，所以 `chain` 固定�
 
 ### 安全说明
 
-- ✅ **API Key 本地存储** - 敏感信息只存在你的服务器
+- ✅ **私钥本地存储** - API 钱包私钥只存在你的服务器
 - ✅ **开源代码** - 完整代码可审查
 - ✅ **云端可选** - 可完全离线运行
 - ✅ **非 root 运行** - Docker 以非特权用户运行
@@ -335,7 +375,7 @@ AsterDex V3 的每个请求都由 EVM API 钱包签名，所以 `chain` 固定�
 - 🌐 **官网**: [jlp.finance](https://jlp.finance)
 - 📊 **仪表盘**: [jlp.finance/dashboard](https://jlp.finance/dashboard)
 - 📖 **文档**: [jlp.finance/docs](https://jlp.finance/docs)
-- ⚙️ **配置生成器**: [jlp.finance/download](https://jlp.finance/download)
+- ⚙️ **授权与部署**: [jlp.finance/settings/license](https://jlp.finance/zh/settings/license)
 
 ---
 
@@ -349,6 +389,7 @@ jlp-hedge-trading/
 │   ├── client.py            # Cloud API client | 云端 API 客户端
 │   ├── license_manager.py   # License management | License 管理
 │   ├── data_reporter.py     # Data reporting | 数据上报
+│   ├── log_upload.py        # Log upload | 日志上传
 │   └── config_sync.py       # Config sync | 配置同步
 ├── services/                # Business services | 业务服务
 │   ├── order_executor.py    # Order execution | 订单执行

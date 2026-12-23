@@ -14,7 +14,7 @@
 # 生产只用固定版本镜像（不要用 latest），自动更新默认关闭。
 # 需要 Watchtower 自动更新时显式启用: docker compose --profile auto-update up -d
 #
-# Or use the config generator at: https://jlp.finance/download
+# Or use the config generator at: https://jlp.finance/settings/license
 #
 # View Logs:
 #   docker compose logs -f

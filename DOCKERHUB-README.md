@@ -34,42 +34,45 @@ Visit [jlp.finance](https://jlp.finance) to subscribe and get your license key.
 
 ### 2. Create Config | 创建配置
 
-Use the [Config Generator](https://jlp.finance/download) to generate your configuration files.
+Use the config generator on the [License page](https://jlp.finance/settings/license) to generate `accounts.json`, and save it as `~/jlp-hedge/data/accounts.json`.
 
-使用 [配置生成器](https://jlp.finance/download) 生成您的配置文件。
+使用[授权页](https://jlp.finance/zh/settings/license)的配置生成器生成 `accounts.json`，保存为 `~/jlp-hedge/data/accounts.json`。
 
 ### 3. Run with Docker | 使用 Docker 运行
 
 ```bash
 # Create directories | 创建目录
-mkdir -p ~/jlp-hedge/{config,data,logs}
+mkdir -p ~/jlp-hedge/{data,logs}
 cd ~/jlp-hedge
+
+# The container runs as UID 1000 | 容器以 UID 1000 运行
+chmod 600 data/accounts.json
+sudo chown -R 1000:1000 data logs
 
 # Run container | 运行容器
 docker run -d \
-  --name jlp-hedge \
-  --restart always \
+  --name jlp-hedge-executor \
+  --restart unless-stopped \
+  --stop-timeout 30 \
   -e LICENSE_KEY="YOUR_LICENSE_KEY" \
-  -v $(pwd)/config:/app/config:ro \
   -v $(pwd)/data:/app/data \
   -v $(pwd)/logs:/app/logs \
   ring07c/jlphedge:1.2.11
 
 # View logs | 查看日志
-docker logs -f jlp-hedge
+docker logs -f jlp-hedge-executor
 ```
 
 ### 4. Docker Compose (Recommended | 推荐)
 
 ```yaml
-version: '3.8'
 services:
   jlp-hedge:
     image: ring07c/jlphedge:1.2.11
-    container_name: jlp-hedge
+    container_name: jlp-hedge-executor
     restart: unless-stopped
+    stop_grace_period: 30s
     volumes:
-      - ./config:/app/config:ro
       - ./data:/app/data
       - ./logs:/app/logs
     environment:
@@ -86,6 +89,7 @@ services:
 | `CLOUD_API_URL` | No | `https://jlp.finance` | SaaS platform URL (license, data sync) |
 | `HEDGE_API_URL` | No | `https://api.jlp.finance` | Hedge calculation API |
 | `CLOUD_ENABLED` | No | `true` | Enable cloud features |
+| `LOG_UPLOAD` | No | `true` | Upload run logs to the platform. Private keys, signatures and the License Key are removed first |
 | `LOG_LEVEL` | No | `INFO` | Log level (DEBUG/INFO/WARNING/ERROR) |
 | `TZ` | No | `Asia/Shanghai` | Timezone |
 
@@ -94,11 +98,11 @@ services:
 - **Website | 官网**: [jlp.finance](https://jlp.finance)
 - **Dashboard | 仪表盘**: [jlp.finance/dashboard](https://jlp.finance/dashboard)
 - **Documentation | 文档**: [jlp.finance/docs](https://jlp.finance/docs)
-- **Config Generator | 配置生成器**: [jlp.finance/download](https://jlp.finance/download)
+- **License and Deployment | 授权与部署**: [jlp.finance/settings/license](https://jlp.finance/settings/license)
 
 ## Security | 安全说明
 
-- API keys are stored locally only | API 密钥仅存储在本地
+- The API wallet private key is stored only on your server | API 钱包私钥只存在你的服务器
 - Open source code for audit | 开源代码可审查
 - Cloud features are optional | 云端功能可选
 - Runs as non-root user | 以非 root 用户运行
