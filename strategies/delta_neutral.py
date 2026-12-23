@@ -29,6 +29,7 @@ from config.strategy_settings import StrategySettings
 if TYPE_CHECKING:
     from cloud.client import CloudClient
     from cloud.data_reporter import DataReporter
+    from services.run_status import RunStatus
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ class DeltaNeutralStrategy:
         cloud_client: Optional["CloudClient"] = None,
         data_reporter: Optional["DataReporter"] = None,
         license_manager=None,
+        run_status: Optional["RunStatus"] = None,
     ):
         """
         初始化策略
@@ -67,6 +69,7 @@ class DeltaNeutralStrategy:
             global_config: 全局配置
             cloud_client: 云端客户端（可选）
             data_reporter: 数据上报器（可选）
+            run_status: 运行状态文件（可选），供更新程序判断能否切换版本
         """
         self.account_name = account_config.name
         self.account_config = account_config
@@ -76,6 +79,7 @@ class DeltaNeutralStrategy:
         self.cloud_client = cloud_client
         self.data_reporter = data_reporter
         self.license_manager = license_manager
+        self.run_status = run_status
 
         # 当前生效的策略参数; 平台上改过的字段由 set_platform_overrides 传入, 每轮开始前采用
         self.settings = StrategySettings.build(account_config.trading, global_config, {})
@@ -256,6 +260,8 @@ class DeltaNeutralStrategy:
         """
         logger.info(f"[{self.account_name}] 开始调仓检查...")
         self._recheck_soon = False
+        if self.run_status:
+            self.run_status.round_started(self.account_name)
 
         try:
             # 上一轮已经结束, 此时换参数不会影响进行中的挂单
@@ -265,6 +271,8 @@ class DeltaNeutralStrategy:
             # 1. 先撤干净自己的挂单再读持仓: 残留挂单随时可能成交, 会让这一轮重复下单
             await cancel_own_open_orders(self.client, HEDGE_PAIRS, strict=True)
             status = await self.position_manager.get_hedge_status()
+            if self.run_status:
+                self.run_status.positions_read(self.account_name)
 
             if status.jlp_amount <= 0:
                 self._handle_missing_jlp(status)
@@ -370,6 +378,10 @@ class DeltaNeutralStrategy:
                 )
             
             return False
+
+        finally:
+            if self.run_status:
+                self.run_status.round_finished(self.account_name)
 
     async def run_loop(self):
         """运行主循环"""

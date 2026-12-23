@@ -23,6 +23,7 @@ Thumbs.db
 data/equity_history.csv
 data/daily_summary.csv
 data/charts/
+data/status.json
 
 # 配置文件（包含敏感信息）
 config/accounts.json

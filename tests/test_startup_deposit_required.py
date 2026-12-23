@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,14 @@ def _strategy_raising(exc):
 
 
 class DepositRequiredStartupTest(unittest.TestCase):
+    def setUp(self):
+        # main() 会写运行状态文件, 不要写进仓库的 data/
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        status_file = patch.object(main_module, "STATUS_FILE", Path(folder.name) / "status.json")
+        status_file.start()
+        self.addCleanup(status_file.stop)
+
     def test_initialize_returns_false_with_deposit_hint(self):
         err = AsterDexError("主钱包未完成入金", code=DEPOSIT_REQUIRED_CODE)
         with patch.object(main_module, "get_config", _fake_config), patch.object(

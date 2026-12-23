@@ -17,17 +17,18 @@ from typing import Optional
 # 添加项目根目录到 path
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config.settings import load_config, get_config
+from config.settings import DATA_DIR, load_config, get_config
 from config.strategy_settings import parse_overrides
 from strategies.delta_neutral import DeltaNeutralStrategy
 from clients.asterdex_client import AsterDexError, DEPOSIT_REQUIRED_CODE
+from services.run_status import RunStatus
 
 # 云端模块
 from cloud.client import CloudClient, CloudConfig
 from cloud.license_manager import LicenseManager
 from cloud.data_reporter import DataReporter
 from cloud.config_sync import ConfigSync
-from app_version import get_version_info
+from app_version import APP_VERSION, get_version_info
 
 def resolve_log_level(value: Optional[str]) -> int:
     """LOG_LEVEL 环境变量 -> logging 级别; 无效值回退 INFO"""
@@ -49,6 +50,9 @@ logger = logging.getLogger(__name__)
 # 启动失败后退出前的等待秒数 (限制 Docker 重启频率)
 STARTUP_FAILURE_DELAY = 60
 
+# 给服务器上的更新程序看的运行状态
+STATUS_FILE = DATA_DIR / "status.json"
+
 
 class HedgeBot:
     """对冲机器人 (SaaS 版本)"""
@@ -56,10 +60,11 @@ class HedgeBot:
     # 退出时撤单的时间上限 (秒), 须小于 docker-compose 的 stop_grace_period
     SHUTDOWN_CANCEL_TIMEOUT = 20
 
-    def __init__(self):
+    def __init__(self, run_status: Optional[RunStatus] = None):
         self.strategies: list[DeltaNeutralStrategy] = []
         self._tasks: list[asyncio.Task] = []
         self.is_running = False
+        self.run_status = run_status  # 只有常驻进程写运行状态
         
         # 云端组件
         self.cloud_client: Optional[CloudClient] = None
@@ -204,6 +209,7 @@ class HedgeBot:
                     cloud_client=account_cloud_client or self.cloud_client,
                     data_reporter=account_data_reporter or self.data_reporter,
                     license_manager=self.license_manager if self.cloud_enabled else None,
+                    run_status=self.run_status,
                 )
             except ValueError as e:
                 logger.error(f"账户 [{account.name}] 配置有误, 请检查 data/accounts.json: {e}")
@@ -223,6 +229,9 @@ class HedgeBot:
                 logger.error("=" * 60)
                 return False
             self.strategies.append(strategy)
+
+        if self.run_status:
+            self.run_status.set_accounts(s.account_name for s in self.strategies)
 
         logger.info("=" * 60)
         logger.info("  机器人初始化完成")
@@ -461,12 +470,13 @@ async def main():
         await test_cloud_connection()
         return
 
-    bot = HedgeBot()
+    resident = not (args.status or args.once)
+    bot = HedgeBot(run_status=RunStatus(STATUS_FILE, APP_VERSION) if resident else None)
 
     if not await bot.initialize():
         # 常驻模式下先等一会再退出: compose 用 restart: unless-stopped (重启主机后能自动恢复),
         # 这样 License 被拒 / 主钱包未入金时约每分钟重试一次, 不会疯狂重启; 问题解决后自动恢复
-        if not (args.status or args.once):
+        if resident:
             logger.error(f"启动失败, {STARTUP_FAILURE_DELAY} 秒后退出, 由 Docker 重启重试")
             # 容器里 PID 1 默认忽略 SIGTERM, 不处理的话 docker stop / 重新安装要等满 30 秒
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
