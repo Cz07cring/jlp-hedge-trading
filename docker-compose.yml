@@ -61,6 +61,8 @@ services:
       - CLOUD_ENABLED=${CLOUD_ENABLED:-true}
       # 数据上报间隔（秒）
       - REPORT_INTERVAL=${REPORT_INTERVAL:-300}
+      # 把运行日志上传到平台，可在 https://jlp.finance/hedge/logs 查看
+      - LOG_UPLOAD=${LOG_UPLOAD:-true}
       
       # ===== 拆单配置（可选，覆盖 accounts.json）=====
       # 是否启用拆单

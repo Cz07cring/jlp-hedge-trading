@@ -77,6 +77,9 @@ class FakeExchange:
         self.extremes = {p: [self.short[p], self.short[p]] for p in PAIRS}
         self.platform = {}  # get-config 返回的 data; None 表示接口报 500
         self.reports = []  # 上报到平台的数据
+        self.log_answer = 200  # 日志接口的状态码; "refused" 连不上, "hang" 不回应, "lost" 已保存但回应丢失
+        self.log_posts = []  # (时间, 设备, 行数)
+        self.logs = {}  # 平台收下的日志: id -> 行
 
     # ---- 场景控制 ----
 
@@ -124,6 +127,8 @@ class FakeExchange:
             return httpx.Response(200, content=json.dumps(self._hedge(D(params["jlp_amount"]))))
         if request.url.host == "saas.test":
             await asyncio.sleep(self.LATENCY)
+            if path.endswith("/executor/logs"):
+                return await self._receive_logs(request)
             return self._saas(path, request)
 
         self.requests.append((self.loop.time(), request.method, path, params))
@@ -165,6 +170,22 @@ class FakeExchange:
             return httpx.Response(200, json={"success": True, "data": self.platform})
         self.reports.append(json.loads(request.content))
         return httpx.Response(200, json={"success": True, "data": {"saved": 1}})
+
+    async def _receive_logs(self, request):
+        body = json.loads(request.content)
+        self.log_posts.append((self.loop.time(), body["device_id"], len(body["lines"])))
+        answer = self.log_answer(body["lines"]) if callable(self.log_answer) else self.log_answer
+        if answer == "refused":
+            raise httpx.ConnectError("connection refused", request=request)
+        if answer == "hang":
+            await asyncio.sleep(request.extensions["timeout"]["read"])
+            raise httpx.ReadTimeout("timeout", request=request)
+        if answer in (200, "lost"):
+            for line in body["lines"]:
+                self.logs.setdefault(line["id"], line)
+        if answer == "lost":
+            raise httpx.ReadError("connection reset", request=request)
+        return httpx.Response(answer, json={"success": answer == 200})
 
     def _hedge(self, jlp_amount):
         prices = {"SOL": 100.0, "ETH": 2000.0, "BTC": 50000.0}

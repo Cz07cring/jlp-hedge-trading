@@ -337,6 +337,19 @@ class CloudClient:
             logger.error(f"订单上报异常: {e}")
             return {"success": False, "error": str(e)}
     
+    async def upload_logs(self, lines: List[Dict[str, Any]]) -> Optional[int]:
+        """上传运行日志, 返回 HTTP 状态码; 连不上返回 None。这里不写日志, 由调用方处理"""
+        try:
+            client = await self._get_client()
+            resp = await client.post(
+                f"{self.config.api_url}/api/executor/logs",
+                json={"device_id": self.device_id, "lines": lines},
+                timeout=10,
+            )
+            return resp.status_code
+        except Exception:
+            return None
+
     # ========== 配置同步 API ==========
     
     async def get_config(self) -> Dict[str, Any]:

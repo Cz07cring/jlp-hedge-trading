@@ -28,6 +28,7 @@ from cloud.client import CloudClient, CloudConfig
 from cloud.license_manager import LicenseManager
 from cloud.data_reporter import DataReporter
 from cloud.config_sync import ConfigSync
+from cloud.log_upload import start_log_upload
 from app_version import APP_VERSION, get_version_info
 
 def resolve_log_level(value: Optional[str]) -> int:
@@ -471,6 +472,19 @@ async def main():
         return
 
     resident = not (args.status or args.once)
+    uploader = start_log_upload() if resident else None
+    try:
+        return await run_bot(args, resident)
+    except Exception:
+        # 经过 logging 输出, 崩溃原因也能上传到平台
+        logger.exception("执行器异常退出")
+        return 1
+    finally:
+        if uploader:
+            await uploader.stop()
+
+
+async def run_bot(args, resident: bool) -> int:
     bot = HedgeBot(run_status=RunStatus(STATUS_FILE, APP_VERSION) if resident else None)
 
     if not await bot.initialize():
