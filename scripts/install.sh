@@ -732,6 +732,7 @@ show_completion() {
     echo "  Restart:        cd $INSTALL_DIR && docker compose restart"
     echo "  Image:          $PRE_DOCKER_IMAGE (change DOCKER_IMAGE in .env to upgrade)"
     echo "  Update:         curl -fsSL https://jlp.finance/update.sh | bash"
+    echo "  Web upgrades:   curl -fsSL https://jlp.finance/enable-updates.sh | sudo -E bash  (optional: approve new versions on the web page)"
     if [ "${EXECUTOR_STARTED:-false}" != true ]; then
         echo -e "  ${YELLOW}Status:         not started (fill private key in data/accounts.json first)${NC}"
     fi
